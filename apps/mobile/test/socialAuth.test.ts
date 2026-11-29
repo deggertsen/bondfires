@@ -14,6 +14,7 @@ import {
   finishSocialSignIn,
   registrationDestination,
   rememberSocialSignIn,
+  socialSignInCode,
 } from '../lib/socialAuth'
 
 beforeEach(() => {
@@ -22,6 +23,21 @@ beforeEach(() => {
   cancelSocialSignIn()
 })
 describe('social sign-in callback', () => {
+  it.each(['bondfires://auth-callback/', 'bondfires://auth-callback'])(
+    'reads the sign-in code returned to %s',
+    (destination) => {
+      expect(socialSignInCode(`${destination}?code=one-time-code`)).toBe('one-time-code')
+    },
+  )
+  it('rejects a different destination or a callback without a code', () => {
+    for (const url of [
+      'bondfires://auth-callback/other?code=test',
+      'bondfires://other?code=test',
+      'bondfires://auth-callback/',
+    ]) {
+      expect(() => socialSignInCode(url)).toThrow()
+    }
+  })
   it('exchanges a duplicate browser/router callback only once and retains the invitation', async () => {
     rememberSocialSignIn('google', '/invite/test')
     const signIn = vi.fn().mockResolvedValue({ signingIn: true })

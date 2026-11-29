@@ -7,6 +7,17 @@ const DESTINATION_KEY = 'registration-destination'
 type SignIn = ReturnType<typeof useAuthActions>['signIn']
 let exchange: { code: string; promise: Promise<string | undefined> } | undefined
 
+export function socialSignInCode(callback: string): string {
+  // Convex Auth serializes the callback with a root slash when it adds the code.
+  const [destination] = callback.split('?', 1)
+  if (destination !== AUTH_CALLBACK && destination !== `${AUTH_CALLBACK}/`) {
+    throw new Error('Invalid callback')
+  }
+  const code = new URL(callback).searchParams.get('code')
+  if (!code) throw new Error('Missing sign-in code')
+  return code
+}
+
 export function rememberSocialSignIn(provider: 'apple' | 'google', redirectTo?: string) {
   exchange = undefined
   mmkvStorage.setItem(PENDING_KEY, JSON.stringify({ provider, startedAt: Date.now(), redirectTo }))
