@@ -13,6 +13,7 @@ import {
   cancelSocialSignIn,
   finishSocialSignIn,
   rememberSocialSignIn,
+  socialSignInCode,
 } from '../lib/socialAuth'
 
 export function SocialSignInButtons({
@@ -47,11 +48,7 @@ export function SocialSignInButtons({
         cancelSocialSignIn()
         return
       }
-      const url = new URL(result.url)
-      if (`${url.protocol}//${url.host}${url.pathname}` !== AUTH_CALLBACK)
-        throw new Error('Invalid callback')
-      const code = url.searchParams.get('code')
-      if (!code) throw new Error('Missing sign-in code')
+      const code = socialSignInCode(result.url)
       const destination = await finishSocialSignIn(code, signIn)
       router.replace(routes.splash(destination))
     } catch {
