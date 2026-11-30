@@ -6,6 +6,7 @@ import {
   setBondfireVideoIndex,
   setFeedActiveBondfireId,
   setLastLocation,
+  startsNewAppSession,
   telemetry,
   useAppThemeColors,
 } from '@bondfires/app'
@@ -259,14 +260,41 @@ export default function BondfireDetailScreen() {
   }, [bondfireData, bondfireId, router])
 
   useEffect(() => {
+    // Track only this player visit. A hidden player underneath another screen
+    // (such as the recorder) must never redirect that screen on resume.
+    let backgroundedAt: number | null = null
+    const focusedRoute = () => {
+      const state = navigation.getState()
+      return state?.routes[state.index]
+    }
+    let previousRoute: ReturnType<typeof focusedRoute>
     const subscription = AppState.addEventListener('change', (appState) => {
+      if (appState === 'background' && navigation.isFocused() && backgroundedAt === null) {
+        previousRoute = focusedRoute()
+        backgroundedAt = Date.now()
+      }
+      if (appState === 'active') {
+        const goHome =
+          startsNewAppSession(backgroundedAt, Date.now()) &&
+          navigation.isFocused() &&
+          previousRoute !== undefined &&
+          previousRoute === focusedRoute()
+        backgroundedAt = null
+        if (goHome) {
+          router.dismissTo(routes.feed)
+          return
+        }
+      }
       screenState$.isAppActive.set(appState === 'active')
     })
-
+    const unsubscribeBlur = navigation.addListener('blur', () => {
+      backgroundedAt = null
+    })
     return () => {
       subscription.remove()
+      unsubscribeBlur()
     }
-  }, [screenState$])
+  }, [screenState$, navigation, router])
 
   const clearScheduledRestoreScroll = useCallback(() => {
     if (restoreScrollTaskRef.current !== null) {

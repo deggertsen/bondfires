@@ -1,10 +1,4 @@
-import {
-  appActions,
-  appStore$,
-  forceConvexReconnect,
-  getLastLocation,
-  telemetry,
-} from '@bondfires/app'
+import { appActions, appStore$, forceConvexReconnect, telemetry } from '@bondfires/app'
 import { Spinner } from '@bondfires/ui'
 import { AlertTriangle, RefreshCw } from '@bondfires/ui/icons'
 import { useValue } from '@legendapp/state/react'
@@ -218,13 +212,5 @@ export default function SplashScreen() {
   if (currentUser.registrationPending)
     return <Redirect href={routes.completeProfile(destination)} />
   clearRegistrationDestination()
-  if (destination) {
-    return <Redirect href={resolveAuthRedirect(destination)} />
-  }
-
-  const lastLocation = getLastLocation()
-  if (lastLocation?.type === 'bondfire' && lastLocation.bondfireId) {
-    return <Redirect href={routes.bondfire(lastLocation.bondfireId)} />
-  }
-  return <Redirect href={routes.feed} />
+  return <Redirect href={resolveAuthRedirect(destination)} />
 }
