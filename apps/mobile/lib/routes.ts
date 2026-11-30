@@ -38,6 +38,11 @@ export const routes = {
   splash: (redirectTo?: string): Href =>
     redirectTo ? { pathname: '/', params: { redirectTo } } : '/',
 
+  afterSocialSignIn: (redirectTo?: string): Href => ({
+    pathname: '/',
+    params: { afterSocialSignIn: '1', redirectTo },
+  }),
+
   // --- Auth ---
   onboarding: '/(auth)/onboarding',
   signup: '/(auth)/signup',

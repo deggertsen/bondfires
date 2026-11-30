@@ -50,7 +50,7 @@ export function SocialSignInButtons({
       }
       const code = socialSignInCode(result.url)
       const destination = await finishSocialSignIn(code, signIn)
-      router.replace(routes.splash(destination))
+      router.replace(routes.afterSocialSignIn(destination))
     } catch {
       cancelSocialSignIn()
       setError('Unable to sign in. Please try again, or use your existing sign-in method.')
