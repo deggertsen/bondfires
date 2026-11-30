@@ -2,8 +2,8 @@ import { appActions, appStore$, forceConvexReconnect, telemetry } from '@bondfir
 import { Spinner } from '@bondfires/ui'
 import { AlertTriangle, RefreshCw } from '@bondfires/ui/icons'
 import { useValue } from '@legendapp/state/react'
-import { useConvex, useQuery } from 'convex/react'
-import { Redirect, useLocalSearchParams } from 'expo-router'
+import { useConvex, useConvexAuth, useQuery } from 'convex/react'
+import { Link, Redirect, useLocalSearchParams } from 'expo-router'
 import { useEffect, useRef, useState } from 'react'
 import { Pressable } from 'react-native'
 import { Text, YStack } from 'tamagui'
@@ -22,9 +22,16 @@ const LOADING_TIMEOUT_MS = 15_000
 
 export default function SplashScreen() {
   const hasSeenOnboarding = useValue(appStore$.hasSeenOnboarding)
-  const { redirectTo } = useLocalSearchParams<{ redirectTo?: string }>()
-  // Use Convex Auth's actual session state instead of app store
-  const currentUser = useQuery(api.users.current)
+  const { redirectTo, afterSocialSignIn } = useLocalSearchParams<{
+    redirectTo?: string
+    afterSocialSignIn?: string
+  }>()
+  const finishingSignIn = afterSocialSignIn === '1'
+  const { isAuthenticated } = useConvexAuth()
+  const profile = useQuery(api.users.current, finishingSignIn && !isAuthenticated ? 'skip' : {})
+  // The OAuth exchange can finish before the authenticated subscription delivers its first user.
+  // Keep the existing loading, timeout and retry flow active throughout that handoff.
+  const currentUser = finishingSignIn && !profile ? undefined : profile
   const convex = useConvex()
 
   // Slow-query detection: if `currentUser` stays undefined for >3s, log a warning
@@ -180,6 +187,13 @@ export default function SplashScreen() {
               </Text>
             </YStack>
           </Pressable>
+          {finishingSignIn && (
+            <Link href={routes.login(redirectTo)} replace asChild>
+              <Pressable>
+                <Text color="primary">Back to sign in</Text>
+              </Pressable>
+            </Link>
+          )}
         </YStack>
       )
     }
@@ -188,7 +202,7 @@ export default function SplashScreen() {
       <YStack flex={1} alignItems="center" justifyContent="center" backgroundColor={'background'}>
         <Spinner size="large" color={'primary'} />
         <Text marginTop="4" color={'placeholderColor'}>
-          Loading...
+          {finishingSignIn ? 'Finishing sign-in…' : 'Loading...'}
         </Text>
       </YStack>
     )

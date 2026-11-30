@@ -18,7 +18,7 @@ export default function AuthCallbackScreen() {
     }
     void finishSocialSignIn(code, signIn)
       .then((destination) => {
-        router.replace(routes.splash(destination))
+        router.replace(routes.afterSocialSignIn(destination))
       })
       .catch(() => setError(true))
   }, [code, signIn, router])
