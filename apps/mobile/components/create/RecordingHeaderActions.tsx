@@ -9,6 +9,8 @@ interface RecordingHeaderActionsProps {
   cameraSwitchDisabled: boolean
   cameraSwitchInProgress?: boolean
   onOpenNotes?: () => void
+  /** Toggles the header button's accessibility label with the overlay state. */
+  notesOpen?: boolean
 }
 
 export function RecordingHeaderActions({
@@ -16,6 +18,7 @@ export function RecordingHeaderActions({
   cameraSwitchDisabled,
   cameraSwitchInProgress = false,
   onOpenNotes,
+  notesOpen = false,
 }: RecordingHeaderActionsProps) {
   return (
     <XStack gap={12}>
@@ -46,7 +49,7 @@ export function RecordingHeaderActions({
       {onOpenNotes ? (
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel="Open recording notes"
+          accessibilityLabel={notesOpen ? 'Close recording notes' : 'Open recording notes'}
           onPress={onOpenNotes}
         >
           <YStack

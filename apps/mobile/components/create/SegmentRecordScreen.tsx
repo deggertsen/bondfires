@@ -391,7 +391,8 @@ export function SegmentRecordScreen({
           onSwitchCamera={() => void switchCamera()}
           cameraSwitchDisabled={(phase !== 'ready' && phase !== 'recording') || switchingCamera}
           cameraSwitchInProgress={switchingCamera}
-          onOpenNotes={options.isResponse ? () => setShowNotes(true) : undefined}
+          onOpenNotes={options.isResponse ? () => setShowNotes((open) => !open) : undefined}
+          notesOpen={showNotes}
         />
       </XStack>
       {isRecording && destination?.videoStatus === 'live' && (

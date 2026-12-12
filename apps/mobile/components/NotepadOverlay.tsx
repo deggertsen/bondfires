@@ -1,6 +1,6 @@
 import { notepadActions, notepadStore$, useAppThemeColors } from '@bondfires/app'
 import { Button, Text, XStack, YStack } from '@bondfires/ui'
-import { Trash2 } from '@bondfires/ui/icons'
+import { Trash2, X } from '@bondfires/ui/icons'
 import { useValue } from '@legendapp/state/react'
 import { useEffect, useRef } from 'react'
 import { Pressable, StyleSheet, TextInput, type TextInputInstance } from 'react-native'
@@ -54,6 +54,12 @@ export function NotepadOverlay({
       behavior="padding"
       keyboardVerticalOffset={0}
     >
+      {/**
+       * Tap-outside-to-close is deliberately NOT relied on: the sheet fills the
+       * whole area below the header, so a backdrop press region would have no
+       * reachable pixels. The visible Close button is the dismissal affordance,
+       * plus the header notes button toggles on the recorder screen.
+       */}
       <Pressable style={styles.container} onPress={onClose}>
         <YStack
           flex={1}
@@ -62,6 +68,21 @@ export function NotepadOverlay({
           paddingBottom={12}
           onPress={(e) => e.stopPropagation()}
         >
+          <XStack alignItems="center" justifyContent="space-between" paddingBottom={4}>
+            <Text color={'color'} fontSize={12} fontWeight="700" opacity={0.6}>
+              NOTES
+            </Text>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Close notes"
+              hitSlop={8}
+              onPress={onClose}
+            >
+              <YStack padding={4} alignItems="center" justifyContent="center">
+                <X size={20} color={colors.color} />
+              </YStack>
+            </Pressable>
+          </XStack>
           <TextInput
             ref={textInputRef}
             style={[styles.textInput, { color: colors.color }]}
