@@ -20,6 +20,7 @@ packages/ui/                    — Shared Tamagui components
 packages/app/                   — Features, hooks, Legend State stores
 packages/config/                — Tamagui configuration
 apps/mobile/modules/bondfire-live-publisher/  — Live streaming publisher module
+apps/mobile/modules/bondfire-age-signal/  — Native age-range signals (only place native age APIs are called; backs teen gating)
 scripts/                        — Release, provisioning, dev helpers
 ```
 
