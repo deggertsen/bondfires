@@ -930,6 +930,11 @@ export const cleanupUserBatch = internalMutation({
         .query('notificationDeliveries')
         .withIndex('by_user_thread', (q) => q.eq('userId', userId))
         .take(BATCH_SIZE)
+    if (stage === 'missed_push_log')
+      rows = await ctx.db
+        .query('missedPushLog')
+        .withIndex('by_user_createdAt', (q) => q.eq('userId', userId))
+        .take(BATCH_SIZE)
     if (stage === 'reports_reporter')
       rows = await ctx.db
         .query('reports')
