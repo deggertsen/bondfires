@@ -38,6 +38,9 @@ export function PushPermissionNudge({ communityGateDismissed }: PushPermissionNu
   // A new session remounts the sheet so it re-checks eligibility.
   const sessionStartedAt = useValue(appSessionStore$.startedAt)
   const notificationsEnabled = useValue(appStore$.preferences.notificationsEnabled)
+  // An OS-level revocation flips the preference off itself — the feed nudge
+  // must stay reachable as the recovery path in that case.
+  const osRevoked = useValue(appStore$.pushPrimer.osRevoked)
   const isPaywallVisible = useValue(subscriptionStore$.isPaywallVisible)
   const isExplainerVisible = useValue(freeUpgradeStore$.isExplainerVisible)
 
@@ -55,7 +58,7 @@ export function PushPermissionNudge({ communityGateDismissed }: PushPermissionNu
     <PushPrimerSheet
       key={sessionStartedAt}
       context="feed"
-      trigger={notificationsEnabled && !blocked}
+      trigger={(notificationsEnabled || osRevoked) && !blocked}
     />
   )
 }

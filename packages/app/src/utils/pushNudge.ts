@@ -36,11 +36,20 @@ export interface PushNudgeContext {
   notificationsEnabled: boolean
   /** Once-per-session and decline budget (`appActions.shouldShowPushPrimer()`). */
   primerEligible: boolean
+  /**
+   * The OS permission was granted once and later revoked in system settings
+   * (`pushPrimer.osRevoked`). The app itself flips the in-app preference off
+   * in that case, so it must not count as a user opt-out — a preference that
+   * is off purely because of the revocation is exactly who a recovery nudge
+   * in `settings` mode is for.
+   */
+  osRevoked?: boolean
 }
 
 /** Synchronous preconditions checked before reading the OS permission. */
 export function canConsiderPushNudge(context: PushNudgeContext): boolean {
-  return context.isPhysicalDevice && context.notificationsEnabled && context.primerEligible
+  const optedOut = !context.notificationsEnabled && !context.osRevoked
+  return context.isPhysicalDevice && !optedOut && context.primerEligible
 }
 
 /**

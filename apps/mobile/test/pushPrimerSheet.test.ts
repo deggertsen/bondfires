@@ -8,6 +8,7 @@ const mocks = vi.hoisted(() => ({
   eligible: true,
   physical: true,
   enabled: true,
+  osRevoked: false,
   permission: vi.fn<() => Promise<PushPermissionState | null>>(),
   request: vi.fn<() => Promise<boolean>>(),
   release: vi.fn(),
@@ -30,7 +31,10 @@ vi.mock('@bondfires/app', async () => ({
     recordPushPrimerAccepted: mocks.accepted,
     recordPushPrimerDeclined: mocks.declined,
   },
-  appStore$: { preferences: { notificationsEnabled: { peek: () => mocks.enabled } } },
+  appStore$: {
+    preferences: { notificationsEnabled: { peek: () => mocks.enabled } },
+    pushPrimer: { osRevoked: { peek: () => mocks.osRevoked } },
+  },
   getPushPermissionState: mocks.permission,
   requestPushPermission: mocks.request,
   onReturnToApp: mocks.returnToApp,
@@ -78,6 +82,7 @@ describe('PushPrimerSheet lifecycle', () => {
     mocks.eligible = true
     mocks.physical = true
     mocks.enabled = true
+    mocks.osRevoked = false
     mocks.permission.mockResolvedValue(denied)
     mocks.request.mockResolvedValue(false)
     mocks.openSettings.mockResolvedValue(undefined)
@@ -150,6 +155,16 @@ describe('PushPrimerSheet lifecycle', () => {
       expect(sheet().props.open).toBe(false)
     },
   )
+
+  it('prompts in recovery mode when the OS permission was revoked after the earlier grant', async () => {
+    // The preference is off, but it was flipped off by the app itself on
+    // detecting the revocation — not by the user opting out in-app.
+    mocks.enabled = false
+    mocks.osRevoked = true
+    await render(true)
+    expect(mocks.permission).toHaveBeenCalledOnce()
+    expect(sheet().props.open).toBe(true)
+  })
 
   it.each([true, false])('records acceptance only for an OS grant (%s)', async (granted) => {
     mocks.request.mockResolvedValue(granted)

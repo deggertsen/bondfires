@@ -192,6 +192,10 @@ export interface UsePushNotificationsOptions {
   onNotificationResponse?: (response: Notifications.NotificationResponse) => void
   // Called when OS push permission has been revoked since last active
   onPermissionRevoked?: () => void
+  // Called when OS push permission is detected as granted again (foreground
+  // re-check or mount-time check). Lets the owner sync app state, e.g. after
+  // a revocation that turned notifications off in-app.
+  onPermissionRestored?: () => void
 }
 
 export interface UsePushNotificationsResult {
@@ -240,6 +244,7 @@ export function usePushNotifications(
     onNotificationReceived,
     onNotificationResponse,
     onPermissionRevoked,
+    onPermissionRestored,
   } = options
 
   const [expoPushToken, setExpoPushToken] = useState<string | null>(null)
@@ -259,6 +264,8 @@ export function usePushNotifications(
   onNotificationResponseRef.current = onNotificationResponse
   const onPermissionRevokedRef = useRef(onPermissionRevoked)
   onPermissionRevokedRef.current = onPermissionRevoked
+  const onPermissionRestoredRef = useRef(onPermissionRestored)
+  onPermissionRestoredRef.current = onPermissionRestored
   const lastHandledNotificationResponseIdRef = useRef<string | null>(null)
 
   const dispatchNotificationResponse = useCallback(
@@ -637,6 +644,10 @@ export function usePushNotifications(
             return
           }
 
+          // Granted again — let the owner heal any revocation-driven app state
+          // (self-guarded in the callback when no revocation is on record).
+          onPermissionRestoredRef.current?.()
+
           await ensureAndroidNotificationChannel()
 
           const native = await getNativePushToken()
@@ -698,6 +709,9 @@ export function usePushNotifications(
       const { status } = await Notifications.getPermissionsAsync()
       telemetry.breadcrumb('push:mount:check', { permissionStatus: status })
       if (status === 'granted') {
+        // Heal revocation-driven app state on cold start too (self-guarded).
+        onPermissionRestoredRef.current?.()
+
         // Already have permission, get token
         try {
           await ensureAndroidNotificationChannel()

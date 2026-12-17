@@ -54,6 +54,11 @@ export interface AppState {
     declineCount: number
     // User said yes and the OS permission was actually granted.
     accepted: boolean
+    // The OS permission was granted once and later revoked in system settings.
+    // Distinct from an in-app opt-out: `accepted` is reset and the recovery
+    // nudge (Settings mode) is allowed to fire again. Cleared when the OS
+    // permission is granted again or the user opts out in-app.
+    osRevoked: boolean
   }
 }
 
@@ -79,6 +84,7 @@ const defaultState: AppState = {
     lastShownAt: null,
     declineCount: 0,
     accepted: false,
+    osRevoked: false,
   },
 }
 
@@ -148,6 +154,10 @@ export const appActions = {
 
   setNotificationsEnabled: (enabled: boolean) => {
     appStore$.preferences.notificationsEnabled.set(enabled)
+    if (!enabled) {
+      // An explicit in-app opt-out overrides any OS-revocation recovery state.
+      appStore$.pushPrimer.osRevoked.set(false)
+    }
   },
 
   setPlaybackQuality: (quality: 720 | 1080) => {
@@ -223,5 +233,29 @@ export const appActions = {
 
   recordPushPrimerAccepted: () => {
     appStore$.pushPrimer.accepted.set(true)
+  },
+
+  /**
+   * Called when the OS permission is detected as revoked (e.g. the user turned
+   * notifications off in system settings while the app was closed). Resets the
+   * first-grant latch so the recovery nudge can fire in later sessions, and
+   * syncs the in-app toggle to reality. Sets the OS-revoked flag directly —
+   * not via setNotificationsEnabled — so it survives its own pref flip.
+   */
+  markOsPermissionRevoked: () => {
+    appStore$.pushPrimer.accepted.set(false)
+    appStore$.pushPrimer.osRevoked.set(true)
+    appStore$.preferences.notificationsEnabled.set(false)
+  },
+
+  /**
+   * Called when the OS permission is detected as granted again after a
+   * revocation (foreground or mount check). No-op unless a revocation is on
+   * record, so a user who intentionally opted out in-app is not force-enabled.
+   */
+  markOsPermissionRestoredIfRevoked: () => {
+    if (!appStore$.pushPrimer.osRevoked.peek()) return
+    appStore$.pushPrimer.osRevoked.set(false)
+    appStore$.preferences.notificationsEnabled.set(true)
   },
 }
