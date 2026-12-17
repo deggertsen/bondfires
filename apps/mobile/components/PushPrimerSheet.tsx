@@ -74,9 +74,9 @@ const COPY: Record<PushPrimerContext, Record<PushNudgeMode, PrimerCopy>> = {
  * in the same moment cannot both open.
  *
  * Self-gating: renders nothing unless this is a physical device, the in-app
- * notifications preference is on, the primer is eligible (never accepted,
- * not yet shown this app session) and OS permission isn't
- * already granted.
+ * notifications preference is on (or the OS permission was revoked after the
+ * last grant — the recovery case), the primer is eligible (never accepted,
+ * not yet shown this app session) and OS permission isn't already granted.
  * Mount it with `trigger` set when the moment is right.
  */
 interface PushPrimerSheetProps {
@@ -105,6 +105,7 @@ export function PushPrimerSheet({ trigger, context }: PushPrimerSheetProps) {
       isPhysicalDevice: Device.isDevice,
       notificationsEnabled: appStore$.preferences.notificationsEnabled.peek(),
       primerEligible: appActions.shouldShowPushPrimer(),
+      osRevoked: appStore$.pushPrimer.osRevoked.peek() ?? false,
     })
     if (!eligible) return
 

@@ -45,6 +45,29 @@ describe('canConsiderPushNudge', () => {
       expect(canConsiderPushNudge({ ...eligible, [key]: false })).toBe(false)
     },
   )
+
+  it('allows the nudge when the OS permission was revoked after the earlier grant', () => {
+    // The app flips the in-app preference off itself on revocation — that is
+    // not an opt-out, and the recovery nudge must stay reachable.
+    expect(
+      canConsiderPushNudge({ ...eligible, notificationsEnabled: false, osRevoked: true }),
+    ).toBe(true)
+  })
+
+  it('blocks when the preference is off and no OS revocation is on record', () => {
+    expect(canConsiderPushNudge({ ...eligible, notificationsEnabled: false })).toBe(false)
+  })
+
+  it('blocks when the device is not physical even during OS-revocation recovery', () => {
+    expect(
+      canConsiderPushNudge({
+        isPhysicalDevice: false,
+        notificationsEnabled: false,
+        osRevoked: true,
+        primerEligible: true,
+      }),
+    ).toBe(false)
+  })
 })
 
 describe('requestPushFromNudge', () => {

@@ -12,6 +12,11 @@ import { isUserEligibleForCamp } from './agePolicy'
 import { isCampParticipableStatus } from './campLifecycle'
 import { isHearthParticipantAuthorized } from './familyRelationships'
 import {
+  type MissedPushOutcome,
+  missedPushKindForData,
+  missedPushThreadKey,
+} from './lib/missedPush'
+import {
   accessApprovedBody,
   accessApprovedTitle,
   hearthJoinBody,
@@ -114,6 +119,35 @@ async function recordPushSendEvent(
     })
   } catch {
     // Best-effort diagnostic telemetry must never block notification delivery.
+  }
+}
+
+/**
+ * Log a push that reached none of the user's devices, for the in-app digest.
+ * Pushes outside the digest's groups (reminders, account notices, tests) are
+ * skipped. Best-effort: a failed write must never fail the send.
+ */
+async function recordMissedPush(
+  ctx: ActionCtx,
+  args: {
+    userId: Id<'users'>
+    category: NotificationCategory | undefined
+    data: unknown
+    outcome: MissedPushOutcome
+  },
+) {
+  const kind = missedPushKindForData(args.data)
+  if (!kind) return
+  try {
+    await ctx.runMutation(internal.missedPush.record, {
+      userId: args.userId,
+      kind,
+      category: args.category ?? 'uncategorized',
+      threadKey: missedPushThreadKey(args.data),
+      outcome: args.outcome,
+    })
+  } catch {
+    // The digest is a convenience; delivery bookkeeping must not depend on it.
   }
 }
 
@@ -365,6 +399,12 @@ export const sendToUser = internalAction({
           title: args.title,
         },
       })
+      await recordMissedPush(ctx, {
+        userId: args.userId,
+        category: args.category,
+        data: args.data,
+        outcome: 'no_tokens',
+      })
       return { success: false, error: 'No device tokens found for user' }
     }
 
@@ -442,6 +482,15 @@ export const sendToUser = internalAction({
         },
       })
 
+      if (result.successCount === 0) {
+        await recordMissedPush(ctx, {
+          userId: args.userId,
+          category: args.category,
+          data: args.data,
+          outcome: 'provider_failure',
+        })
+      }
+
       return {
         success: result.success,
         successCount: result.successCount,
@@ -462,6 +511,12 @@ export const sendToUser = internalAction({
         },
       })
       console.error('Error sending native push notification:', errorMessage)
+      await recordMissedPush(ctx, {
+        userId: args.userId,
+        category: args.category,
+        data: args.data,
+        outcome: 'provider_failure',
+      })
       return { success: false, error: errorMessage }
     }
   },

@@ -1,6 +1,7 @@
 import { observable, syncState, when } from '@legendapp/state'
 import { ObservablePersistMMKV } from '@legendapp/state/persist-plugins/mmkv'
 import { configureObservableSync, syncObservable } from '@legendapp/state/sync'
+import type { MissedDigestState } from '../utils/missedDigest'
 import { isPushPrimerEligible } from '../utils/pushNudge'
 import { appSessionStore$ } from './appSession.store'
 
@@ -54,7 +55,16 @@ export interface AppState {
     declineCount: number
     // User said yes and the OS permission was actually granted.
     accepted: boolean
+    // The OS permission was granted once and later revoked in system settings.
+    // Distinct from an in-app opt-out: `accepted` is reset and the recovery
+    // nudge (Settings mode) is allowed to fire again. Cleared when the OS
+    // permission is granted again or the user opts out in-app.
+    osRevoked: boolean
   }
+
+  // Missed-push digest (MissedActivitySheet): what didn't reach this phone
+  // while notifications were off. Shares the primer's one-per-session slot.
+  missedDigest: MissedDigestState
 }
 
 const defaultState: AppState = {
@@ -79,6 +89,11 @@ const defaultState: AppState = {
     lastShownAt: null,
     declineCount: 0,
     accepted: false,
+    osRevoked: false,
+  },
+  missedDigest: {
+    lastShownAt: null,
+    settledThrough: null,
   },
 }
 
@@ -148,6 +163,10 @@ export const appActions = {
 
   setNotificationsEnabled: (enabled: boolean) => {
     appStore$.preferences.notificationsEnabled.set(enabled)
+    if (!enabled) {
+      // An explicit in-app opt-out overrides any OS-revocation recovery state.
+      appStore$.pushPrimer.osRevoked.set(false)
+    }
   },
 
   setPlaybackQuality: (quality: 720 | 1080) => {
@@ -189,6 +208,36 @@ export const appActions = {
     appStore$.set(defaultState)
   },
 
+  // ── Missed-push digest ──
+
+  /** Snapshot for `canConsiderMissedDigest`; tolerates installs that predate the key. */
+  getMissedDigestState: (): MissedDigestState => ({
+    lastShownAt: appStore$.missedDigest.lastShownAt.peek() ?? null,
+    settledThrough: appStore$.missedDigest.settledThrough.peek() ?? null,
+  }),
+
+  /**
+   * Claim the digest synchronously, the same way as `claimPushPrimer`: records
+   * "shown" and returns a release function to call only if the sheet never
+   * opened. Eligibility is checked by the caller.
+   */
+  claimMissedDigest: (): (() => void) => {
+    const previous = appStore$.missedDigest.lastShownAt.peek() ?? null
+    const claimedAt = Date.now()
+    appStore$.missedDigest.lastShownAt.set(claimedAt)
+    return () => {
+      if (appStore$.missedDigest.lastShownAt.peek() === claimedAt) {
+        appStore$.missedDigest.lastShownAt.set(previous)
+      }
+    }
+  },
+
+  /** The user has seen every miss up to this server timestamp. */
+  settleMissedDigest: (through: number) => {
+    const current = appStore$.missedDigest.settledThrough.peek() ?? 0
+    if (through > current) appStore$.missedDigest.settledThrough.set(through)
+  },
+
   // ── Push permission priming ──
 
   /** Whether the in-app push pre-prompt may be shown right now. */
@@ -223,5 +272,29 @@ export const appActions = {
 
   recordPushPrimerAccepted: () => {
     appStore$.pushPrimer.accepted.set(true)
+  },
+
+  /**
+   * Called when the OS permission is detected as revoked (e.g. the user turned
+   * notifications off in system settings while the app was closed). Resets the
+   * first-grant latch so the recovery nudge can fire in later sessions, and
+   * syncs the in-app toggle to reality. Sets the OS-revoked flag directly —
+   * not via setNotificationsEnabled — so it survives its own pref flip.
+   */
+  markOsPermissionRevoked: () => {
+    appStore$.pushPrimer.accepted.set(false)
+    appStore$.pushPrimer.osRevoked.set(true)
+    appStore$.preferences.notificationsEnabled.set(false)
+  },
+
+  /**
+   * Called when the OS permission is detected as granted again after a
+   * revocation (foreground or mount check). No-op unless a revocation is on
+   * record, so a user who intentionally opted out in-app is not force-enabled.
+   */
+  markOsPermissionRestoredIfRevoked: () => {
+    if (!appStore$.pushPrimer.osRevoked.peek()) return
+    appStore$.pushPrimer.osRevoked.set(false)
+    appStore$.preferences.notificationsEnabled.set(true)
   },
 }

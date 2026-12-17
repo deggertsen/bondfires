@@ -527,10 +527,18 @@ function AppContent() {
       // Notification received in foreground - could show in-app alert here
     },
     onPermissionRevoked: () => {
-      // OS permission was revoked while app was backgrounded — sync the
-      // app store so the settings toggle reflects reality instead of
-      // showing notifications as "enabled" when nothing can arrive.
-      appActions.setNotificationsEnabled(false)
+      // OS permission was revoked (e.g. turned off in system settings while
+      // the app was closed). Un-latch the first-grant primer so the recovery
+      // nudge can fire again in Settings mode, and sync the app store so the
+      // settings toggle reflects reality instead of showing notifications as
+      // "enabled" when nothing can arrive.
+      appActions.markOsPermissionRevoked()
+    },
+    onPermissionRestored: () => {
+      // OS permission came back (user re-enabled in system settings). Restore
+      // the in-app toggle — only when the off state came from the revocation,
+      // not from an explicit in-app opt-out (self-guarded in the action).
+      appActions.markOsPermissionRestoredIfRevoked()
     },
   })
 
