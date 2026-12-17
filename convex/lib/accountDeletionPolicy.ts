@@ -33,6 +33,7 @@ export const ACCOUNT_DELETION_USER_STAGES = [
   'watch_events',
   'device_tokens',
   'notification_deliveries',
+  'missed_push_log',
   'reports_reporter',
   'reports_owner',
   'client_logs',

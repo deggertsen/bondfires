@@ -94,6 +94,14 @@ crons.daily(
 // Runs daily at 12:00 UTC.
 crons.daily('purge old client logs', { hourUTC: 12, minuteUTC: 0 }, internal.clientLogs.purgeOld)
 
+// Missed-push digest rows are only shown for 7 days; keep 30 for diagnostics.
+crons.daily(
+  'purge old missed push log',
+  { hourUTC: 12, minuteUTC: 10 },
+  internal.missedPush.purgeOld,
+  {},
+)
+
 crons.daily(
   'cleanup stale abuse windows',
   { hourUTC: 12, minuteUTC: 20 },

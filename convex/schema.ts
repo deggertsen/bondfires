@@ -1,6 +1,7 @@
 import { authTables } from '@convex-dev/auth/server'
 import { defineSchema, defineTable } from 'convex/server'
 import { v } from 'convex/values'
+import { missedPushKind, missedPushOutcome } from './lib/missedPush'
 
 const subscriptionTier = v.union(
   v.literal('free'),
@@ -1023,6 +1024,24 @@ export default defineSchema({
     .index('by_video_user', ['videoKey', 'userId'])
     .index('by_user_thread', ['userId', 'threadKey'])
     .index('by_thread', ['threadKey', 'sentAt']),
+
+  // Pushes that reached none of the recipient's devices (no registered
+  // token, or every provider send failed). Product state for the in-app
+  // "what you missed" digest, not telemetry: holds the group and thread only,
+  // never the notification text. Purged after 30 days.
+  missedPushLog: defineTable({
+    userId: v.id('users'),
+    kind: missedPushKind,
+    // Push preference category, for diagnostics ('uncategorized' when absent).
+    category: v.string(),
+    // bondfireId (or campId) the push was about; cooldown key and future deep links.
+    threadKey: v.optional(v.string()),
+    outcome: missedPushOutcome,
+    createdAt: v.number(),
+  })
+    .index('by_user_createdAt', ['userId', 'createdAt'])
+    .index('by_user_kind_thread', ['userId', 'kind', 'threadKey', 'createdAt'])
+    .index('by_createdAt', ['createdAt']),
 
   // Video Reports - for content moderation / child safety compliance
   reports: defineTable({
