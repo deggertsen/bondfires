@@ -2,6 +2,7 @@ import Apple from '@auth/core/providers/apple'
 import Google from '@auth/core/providers/google'
 import Resend from '@auth/core/providers/resend'
 import { Password } from '@convex-dev/auth/providers/Password'
+import { scrypt } from 'hash-wasm'
 import { convexAuth } from '@convex-dev/auth/server'
 import { internal } from './_generated/api'
 import type { Id } from './_generated/dataModel'
@@ -21,6 +22,68 @@ function generateOTP(): string {
   // Get a 6-digit number (000000 to 999999)
   const code = (array[0] % 1000000).toString().padStart(6, '0')
   return code
+}
+
+// Lucia's pure-JS Scrypt (the library default) exceeds Convex's 1 s mutation
+// limit on the Wasm UDF runtime, so every password sign-in, reset, and
+// sign-up times out (convex/convex-auth#1022). hash-wasm runs the identical
+// derivation in ~0.1 s. These functions are byte-compatible with lucia's
+// Scrypt storage (`salt:key`, lowercase hex, 16-byte salt, N=16384 r=16 p=1,
+// 64-byte key), so all existing stored hashes keep verifying.
+function encodeHex(bytes: Uint8Array): string {
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
+}
+
+function constantTimeHexEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false
+  let diff = 0
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i)
+  }
+  return diff === 0
+}
+
+async function deriveScryptHex(
+  password: string,
+  salt: string,
+  blockSize: number,
+): Promise<string> {
+  return scrypt({
+    password: password.normalize('NFKC'),
+    salt,
+    costFactor: 16384,
+    blockSize,
+    parallelism: 1,
+    hashLength: 64,
+    outputType: 'hex',
+  })
+}
+
+// Mirrors lucia's Scrypt (r=16) plus the legacy 2-part (r=8) and s2-prefixed
+// formats its LegacyScrypt class still accepts.
+const luciaCompatibleScrypt = {
+  async hashSecret(password: string): Promise<string> {
+    const salt = encodeHex(crypto.getRandomValues(new Uint8Array(16)))
+    const key = await deriveScryptHex(password, salt, 16)
+    return `${salt}:${key}`
+  },
+  async verifySecret(password: string, hash: string): Promise<boolean> {
+    const parts = hash.split(':')
+    if (parts.length === 2) {
+      const [salt, key] = parts
+      for (const blockSize of [16, 8]) {
+        const derived = await deriveScryptHex(password, salt, blockSize)
+        if (constantTimeHexEqual(derived, key.toLowerCase())) return true
+      }
+      return false
+    }
+    if (parts.length === 3 && parts[0] === 's2') {
+      const [, salt, key] = parts
+      const derived = await deriveScryptHex(password, salt, 16)
+      return constantTimeHexEqual(derived, key.toLowerCase())
+    }
+    return false
+  },
 }
 
 // Custom Resend email provider for OTP verification
@@ -111,6 +174,7 @@ const ResendPasswordReset = Resend({
 
 // Password provider with email verification, password reset, and profile support
 const PasswordWithVerification = Password({
+  crypto: luciaCompatibleScrypt,
   // Profile fields to include when creating a user.
   // Only requires a device age range or birth month during signUp.
   profile(params) {

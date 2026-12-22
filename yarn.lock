@@ -6557,6 +6557,7 @@ __metadata:
     convex: "npm:^1.45.0"
     convex-test: "npm:^0.0.59"
     google-auth-library: "npm:10.9.1"
+    hash-wasm: "npm:^4"
     turbo: "npm:^2.10.12"
     typescript: "npm:^6.0.0"
     vitest: "npm:^4.1.11"
@@ -8819,6 +8820,13 @@ __metadata:
   dependencies:
     has-symbols: "npm:^1.0.3"
   checksum: 10c0/a8b166462192bafe3d9b6e420a1d581d93dd867adb61be223a17a8d6dad147aa77a8be32c961bb2f27b3ef893cae8d36f564ab651f5e9b7938ae86f74027c48c
+  languageName: node
+  linkType: hard
+
+"hash-wasm@npm:^4":
+  version: 4.13.0
+  resolution: "hash-wasm@npm:4.13.0"
+  checksum: 10c0/9dd3e8a360b4c333b5d59bf54d592c496a79b6d7ce25092d5509917e739dd1391fe3a92a22834828c69e87e5e97b4b7dad84e81378a80e92d1ae438d620ad305
   languageName: node
   linkType: hard
 
