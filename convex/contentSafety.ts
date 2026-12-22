@@ -2,6 +2,33 @@ import type { Doc, Id } from './_generated/dataModel'
 import type { MutationCtx, QueryCtx } from './_generated/server'
 import { throwUserError } from './errors'
 
+// Bump when the data, recipients or purpose of optional AI sharing changes.
+export const AI_CONSENT_VERSION = 1
+
+export function aiGrant(user: Doc<'users'> | null) {
+  const choice = user?.aiConsent
+  return choice?.enabled && choice.version === AI_CONSENT_VERSION && !user?.accountDeletionStatus
+    ? choice.revision
+    : undefined
+}
+
+export function permitsRecordingAI(
+  owner: Doc<'users'> | null,
+  recording: Doc<'segmentRecordings'>,
+  video: Doc<'bondfires'> | Doc<'bondfireVideos'>,
+) {
+  return (
+    recording.aiConsentRevision !== undefined &&
+    recording.aiConsentRevision === aiGrant(owner) &&
+    owner?._id === recording.userId &&
+    video.userId === recording.userId &&
+    recording.status === 'ready' &&
+    video.segmentRecordingId === recording._id &&
+    (recording.responseId ?? recording.bondfireId) === video._id &&
+    video.moderationStatus !== 'removed'
+  )
+}
+
 export const CURRENT_TERMS_VERSION = '2026-08-31'
 export const CURRENT_COMMUNITY_GUIDELINES_VERSION = '2026-08-31'
 

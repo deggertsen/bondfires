@@ -6,7 +6,7 @@ import type {
   TierInfo,
 } from '@bondfires/app'
 import { useState } from 'react'
-import { Pressable, ScrollView } from 'react-native'
+import { Linking, Platform, Pressable, ScrollView } from 'react-native'
 import { Card, Sheet, Text, XStack, YStack } from 'tamagui'
 import { Button } from './Button'
 import { Check, Crown, Flame, Sparkles, Star, X } from './icons'
@@ -196,6 +196,13 @@ export function SubscriptionPaywall({
               />
             ) : null}
 
+            <Text fontSize={14} color="color">
+              Subscriptions renew automatically at the price shown for each month or year until
+              canceled.
+              {Platform.OS === 'ios'
+                ? ' Manage or cancel in Settings → Apple Account → Subscriptions at least 24 hours before renewal.'
+                : ' Manage or cancel in Google Play → Payments & subscriptions → Subscriptions before renewal.'}
+            </Text>
             {/* Paid tiers */}
             {tiers
               .filter((t) => t.tier !== 'free')
@@ -204,7 +211,7 @@ export function SubscriptionPaywall({
                   key={tier.tier}
                   tier={tier.tier}
                   displayName={tier.displayName}
-                  price={tier.price ?? 'Coming Soon'}
+                  price={tier.price}
                   annualPrice={tier.annualPrice ?? null}
                   productId={tier.productId}
                   annualProductId={tier.annualProductId ?? null}
@@ -237,10 +244,28 @@ export function SubscriptionPaywall({
           </YStack>
         </ScrollView>
 
-        {/* Restore purchases */}
-        <XStack justifyContent="center" paddingVertical={12}>
+        <XStack justifyContent="center" alignItems="center" flexWrap="wrap" columnGap={18}>
+          <Pressable
+            accessibilityRole="link"
+            onPress={() => Linking.openURL('https://bondfires.org/terms')}
+            style={{ paddingVertical: 12 }}
+          >
+            <Text color="color" fontSize={13} textDecorationLine="underline">
+              Terms of Use
+            </Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="link"
+            onPress={() => Linking.openURL('https://bondfires.org/privacy')}
+            style={{ paddingVertical: 12 }}
+          >
+            <Text color="color" fontSize={13} textDecorationLine="underline">
+              Privacy Policy
+            </Text>
+          </Pressable>
           <Pressable
             accessibilityRole="button"
+            style={{ paddingVertical: 12 }}
             accessibilityLabel="Restore subscription purchases"
             onPress={onRestore}
             disabled={isRestoring}
@@ -261,7 +286,7 @@ export function SubscriptionPaywall({
 interface TierCardProps {
   tier: SubscriptionTier
   displayName: string
-  price: string
+  price: string | null
   annualPrice?: string | null
   productId?: string | null
   annualProductId?: string | null
@@ -512,7 +537,7 @@ function AddOnCard({
       </XStack>
 
       <Text color={'placeholderColor'} fontSize={13} marginBottom={12}>
-        {addOn.description}
+        {addOn.description} Each pack is a one-time purchase.
       </Text>
 
       <XStack gap={8} marginBottom={16}>

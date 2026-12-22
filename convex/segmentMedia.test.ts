@@ -15,7 +15,7 @@ import { cachedReadyRowDueForFullCheck, cleanup } from './segmentMedia'
 import * as videos from './videos'
 
 const modules = import.meta.glob('./**/*.ts')
-async function setup(maxDurationMs = 10000) {
+async function setup(maxDurationMs = 10000, enableAI = false) {
   const t = convexTest(schema, modules)
   const fixture = await t.run(async (ctx) => {
     const profile = {
@@ -61,6 +61,7 @@ async function setup(maxDurationMs = 10000) {
     isResponse: false,
     campId: fixture.campId,
   }
+  if (enableAI) await owner.mutation(api.legal.setAIConsent, { enabled: true, version: 1 })
   const record = await owner.mutation(api.segmentMedia.begin, args)
   const receipt = (index: number, duration = 4, checksum = 'a'.repeat(64)) =>
     t.mutation(internal.segmentMedia.receipt, {
@@ -159,7 +160,14 @@ describe('internal recording lifecycle', () => {
   ])(
     'keeps live parent metadata stable (response=$isResponse, finishEarly=$finishEarly)',
     async ({ isResponse, finishEarly }) => {
-      const { t, owner, fixture, args, record: root, receipt: rootReceipt } = await setup(60000)
+      const {
+        t,
+        owner,
+        fixture,
+        args,
+        record: root,
+        receipt: rootReceipt,
+      } = await setup(60000, true)
       if (isResponse) {
         await rootReceipt(-1, 0)
         await rootReceipt(0)
@@ -1522,5 +1530,46 @@ describe('independent media cleanup jobs', () => {
     expect(fetchMock).toHaveBeenCalledOnce()
     expect((await t.run((ctx) => ctx.db.get(record.recordingId)))?.status).toBe('cancelled')
     expect((await t.run((ctx) => ctx.db.get(record.recordId)))?.videoStatus).toBe('errored')
+  })
+})
+
+describe('optional AI for uploads', () => {
+  it('keeps recording available without consent and never upgrades an earlier upload', async () => {
+    const { t, owner, args, fixture, record, receipt } = await setup()
+    const choice = { enabled: true, version: 1 }
+    expect(await owner.query(api.legal.getAcceptanceStatus, {})).toMatchObject({ aiEnabled: null })
+    await expect(t.mutation(api.legal.setAIConsent, choice)).rejects.toThrow('Not authenticated')
+    await expect(owner.mutation(api.legal.setAIConsent, { ...choice, version: 0 })).rejects.toThrow(
+      'Update',
+    )
+    await owner.mutation(api.legal.setAIConsent, { ...choice, enabled: false })
+    expect(await owner.query(api.legal.getAcceptanceStatus, {})).toMatchObject({ aiEnabled: false })
+    await receipt(-1, 0)
+    await receipt(0)
+    await owner.mutation(api.legal.setAIConsent, choice)
+    expect(await owner.mutation(api.segmentMedia.begin, args)).toEqual(record)
+    expect(
+      await owner.mutation(api.segmentMedia.finish, {
+        recordingId: record.recordingId,
+        segmentCount: 1,
+      }),
+    ).toEqual({ complete: true })
+    expect(await t.mutation(internal.segmentTranscription.backfill, {})).toMatchObject({
+      queued: 0,
+    })
+    expect(await t.run((ctx) => ctx.db.query('segmentTranscriptionJobs').collect())).toEqual([])
+    expect(await t.run((ctx) => ctx.db.get(fixture.viewer))).not.toHaveProperty('aiConsent')
+    const next = await owner.mutation(api.segmentMedia.begin, {
+      ...args,
+      localId: '00000000-0000-4000-8000-000000000009',
+    })
+    await owner.mutation(api.legal.setAIConsent, choice)
+    const revision = await t.run(
+      async (ctx) => (await ctx.db.get(fixture.owner))?.aiConsent?.revision,
+    )
+    expect(revision).toBe(2)
+    expect(await t.run((ctx) => ctx.db.get(next.recordingId))).toMatchObject({
+      aiConsentRevision: revision,
+    })
   })
 })

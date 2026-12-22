@@ -10,6 +10,7 @@ import {
   transcriptBodyExternal,
 } from './lib/transcriptBody'
 import { retainedVideoExists } from './retentionCleanup'
+import { eligibleAIRecording } from './segmentTranscription'
 
 /**
  * AI thread insights: stored R2 captions → per-video summary + tags,
@@ -215,8 +216,8 @@ export function videoInsightsPrompt(transcript: string): string {
   ].join('\n')
 }
 
-function threadTitlePrompt(items: Array<{ creatorName: string; summary: string }>): string {
-  const lines = items.map((item, index) => `${index + 1}. ${item.creatorName}: ${item.summary}`)
+function threadTitlePrompt(items: string[]): string {
+  const lines = items.map((summary, index) => `${index + 1}. ${summary}`)
   return [
     'These are the video messages of one ongoing thread between close friends and family, in order:',
     '',
@@ -319,7 +320,9 @@ export const getStoredTranscript = internalQuery({
   args: { table: recordTable, recordId },
   handler: async (ctx, args) => {
     const row = await findTranscriptRow(ctx, args.table, args.recordId)
-    if (!row) return null
+    if (!row?.segmentRecordingId) return null
+    const source = await eligibleAIRecording(ctx, row.segmentRecordingId)
+    if (source?.record._id !== args.recordId || source.table !== args.table) return null
     const body = await readTranscriptBody(ctx, row)
     return {
       text: body.text,
@@ -404,14 +407,10 @@ export const saveVideoInsights = internalMutation({
   },
   handler: async (ctx, args) => {
     const id = args.recordId
-    const document = await ctx.db.get(id)
-    if (!document || !(await retainedVideoExists(ctx, id))) return
-    if (
-      args.expectedSegmentRecordingId &&
-      document.segmentRecordingId !== args.expectedSegmentRecordingId
-    )
-      return
-    if (args.expectedMuxAssetId && document.muxAssetId !== args.expectedMuxAssetId) return
+    if (!args.expectedSegmentRecordingId) return
+    const source = await eligibleAIRecording(ctx, args.expectedSegmentRecordingId)
+    if (source?.record._id !== id || source.table !== args.table) return
+    if (args.expectedMuxAssetId && source.record.muxAssetId !== args.expectedMuxAssetId) return
 
     // Patching an explicit undefined would DELETE the field — a partial LLM
     // result (tags without summary) must not clear a previously saved value.
@@ -449,14 +448,13 @@ export const getThreadDigest = internalQuery({
       .order('asc')
       .collect()
 
-    const items: Array<{ creatorName: string; summary: string }> = []
-    if (bondfire.summary) {
-      items.push({ creatorName: bondfire.creatorName ?? 'Someone', summary: bondfire.summary })
-    }
-    for (const video of videos) {
-      if (video.summary) {
-        items.push({ creatorName: video.creatorName ?? 'Someone', summary: video.summary })
-      }
+    // A reply cannot grant permission for the rest of a thread. Send only
+    // eligible summaries, without attaching names or other profile data.
+    const items: string[] = []
+    for (const video of [bondfire, ...videos]) {
+      if (!video.summary || !video.segmentRecordingId) continue
+      const source = await eligibleAIRecording(ctx, video.segmentRecordingId)
+      if (source?.record._id === video._id) items.push(video.summary)
     }
 
     return { hasUserTitle: Boolean(bondfire.title), items }
@@ -582,39 +580,19 @@ export const listTranscriptsForInsightsRepair = internalQuery({
     const items: Array<{
       table: RecordTable
       recordId: RecordId
-      muxAssetId: string
+      segmentRecordingId: Id<'segmentRecordings'>
     }> = []
     for (const transcript of page.page) {
-      if (transcript.bondfireId) {
-        const bondfire = await ctx.db.get(transcript.bondfireId)
-        if (
-          transcript.muxAssetId &&
-          bondfire?.summary !== undefined &&
-          bondfire.muxAssetId === transcript.muxAssetId
-        ) {
-          items.push({
-            table: 'bondfires',
-            recordId: transcript.bondfireId,
-            muxAssetId: transcript.muxAssetId,
-          })
-        }
-        continue
-      }
-
-      if (transcript.bondfireVideoId) {
-        const video = await ctx.db.get(transcript.bondfireVideoId)
-        if (
-          transcript.muxAssetId &&
-          video?.summary !== undefined &&
-          video.muxAssetId === transcript.muxAssetId
-        ) {
-          items.push({
-            table: 'bondfireVideos',
-            recordId: transcript.bondfireVideoId,
-            muxAssetId: transcript.muxAssetId,
-          })
-        }
-      }
+      if (!transcript.segmentRecordingId) continue
+      const source = await eligibleAIRecording(ctx, transcript.segmentRecordingId)
+      if (!source || source.record.summary === undefined) continue
+      const recordId = transcript.bondfireVideoId ?? transcript.bondfireId
+      if (source.record._id !== recordId) continue
+      items.push({
+        table: source.table,
+        recordId,
+        segmentRecordingId: transcript.segmentRecordingId,
+      })
     }
 
     return {
@@ -632,7 +610,7 @@ export function shouldSkipVideoInsights(
   return summary !== undefined && force !== true
 }
 
-/** Summarize stored R2 transcripts and historical imported transcripts, then
+/** Summarize eligible R2 transcripts, then
  * refresh the thread title. Old scheduled argument fields remain accepted. */
 export const processVideoTranscript = internalAction({
   args: {
@@ -652,9 +630,8 @@ export const processVideoTranscript = internalAction({
     })
     if (
       !record ||
-      (args.segmentRecordingId
-        ? record.segmentRecordingId !== args.segmentRecordingId
-        : !args.muxAssetId || record.muxAssetId !== args.muxAssetId)
+      !args.segmentRecordingId ||
+      record.segmentRecordingId !== args.segmentRecordingId
     ) {
       return { processed: false, reason: 'record_not_found' }
     }
@@ -669,12 +646,7 @@ export const processVideoTranscript = internalAction({
       recordId: args.recordId,
     })
     const transcript =
-      stored &&
-      (args.segmentRecordingId
-        ? stored.segmentRecordingId === args.segmentRecordingId
-        : stored.muxAssetId === args.muxAssetId)
-        ? stored.text
-        : undefined
+      stored?.segmentRecordingId === args.segmentRecordingId ? stored.text : undefined
 
     // Native R2 transcription stores text before scheduling insights. Migrated
     // videos retain their stored transcript; never fall back to a retired CDN.
@@ -711,7 +683,7 @@ export const processVideoTranscript = internalAction({
 })
 
 /**
- * Re-summarize every stored transcript that already has AI insights. Batches
+ * Re-summarize eligible recordings that already have AI insights. Batches
  * self-schedule and stagger LLM calls to respect the existing backfill rate.
  * Safe to rerun: each result replaces the prior summary and regenerates its
  * thread title.

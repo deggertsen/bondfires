@@ -22,6 +22,7 @@ import {
   type MutationCtx,
   type QueryCtx,
 } from './_generated/server'
+import { permitsRecordingAI } from './contentSafety'
 import { deleteTranscriptChunks, moveLegacyTranscriptBody } from './lib/transcriptBody'
 import { retainedVideoExists } from './retentionCleanup'
 import { requireSegmentMedia } from './segmentMedia'
@@ -66,7 +67,10 @@ function validSpeechSegments(value: unknown): value is SpeechSegment[] {
   })
 }
 
-async function destination(ctx: QueryCtx | MutationCtx, recordingId: Id<'segmentRecordings'>) {
+export async function eligibleAIRecording(
+  ctx: QueryCtx | MutationCtx,
+  recordingId: Id<'segmentRecordings'>,
+) {
   const recording = await ctx.db.get(recordingId)
   const id = recording?.responseId ?? recording?.bondfireId
   const record = id ? await ctx.db.get(id) : null
@@ -74,14 +78,10 @@ async function destination(ctx: QueryCtx | MutationCtx, recordingId: Id<'segment
   const root = record && 'bondfireId' in record ? await ctx.db.get(record.bondfireId) : record
   if (
     !recording ||
-    recording.status !== 'ready' ||
     !record ||
-    record.segmentRecordingId !== recordingId ||
-    !owner ||
-    owner.accountDeletionStatus ||
+    !permitsRecordingAI(owner, recording, record) ||
     !root ||
     root.moderationStatus === 'removed' ||
-    record.moderationStatus === 'removed' ||
     (root.expiresAt !== undefined && root.expiresAt <= Date.now()) ||
     !(await retainedVideoExists(ctx, record._id))
   )
@@ -115,7 +115,7 @@ async function transcript(
         .first()
 }
 export async function enqueueTranscription(ctx: MutationCtx, recordingId: Id<'segmentRecordings'>) {
-  if (!(await destination(ctx, recordingId))) return false
+  if (!(await eligibleAIRecording(ctx, recordingId))) return false
   const existing = await ctx.db
     .query('segmentTranscriptionJobs')
     .withIndex('by_recording', (q) => q.eq('recordingId', recordingId))
@@ -142,7 +142,7 @@ export const claim = internalMutation({
       .withIndex('by_recording', (q) => q.eq('recordingId', recordingId))
       .unique()
     if (!job || ['ready', 'failed'].includes(job.status) || job.leaseUntil > Date.now()) return null
-    const source = await destination(ctx, recordingId)
+    const source = await eligibleAIRecording(ctx, recordingId)
     if (!source) {
       await ctx.db.delete(job._id)
       return null
@@ -275,7 +275,7 @@ export const completeChunk = internalMutation({
       job.leaseUntil !== args.leaseUntil
     )
       return false
-    const source = await destination(ctx, args.recordingId)
+    const source = await eligibleAIRecording(ctx, args.recordingId)
     if (!source) {
       await ctx.db.delete(job._id)
       return false
@@ -548,7 +548,7 @@ export const claimInsights = internalMutation({
       job.leaseUntil > Date.now()
     )
       return null
-    const source = await destination(ctx, args.recordingId)
+    const source = await eligibleAIRecording(ctx, args.recordingId)
     if (!source) {
       await ctx.db.delete(job._id)
       return null
@@ -642,7 +642,7 @@ async function reviveFailedJob(
   ctx: MutationCtx,
   job: Doc<'segmentTranscriptionJobs'>,
 ): Promise<boolean> {
-  if (!(await destination(ctx, job.recordingId))) {
+  if (!(await eligibleAIRecording(ctx, job.recordingId))) {
     await ctx.db.delete(job._id)
     return false
   }

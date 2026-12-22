@@ -19,6 +19,7 @@ import {
   query,
 } from './_generated/server'
 import { auth } from './auth'
+import { aiGrant } from './contentSafety'
 import { getEntitlementSubscriptionTier, getTierMaxVideoDurationMs } from './entitlements'
 import { throwUserError } from './errors'
 import { recordingMaxDurationSeconds } from './lib/recordingLimits'
@@ -43,7 +44,7 @@ async function requireUser(ctx: QueryCtx | MutationCtx) {
   const userId = await auth.getUserId(ctx)
   const user = userId && (await ctx.db.get(userId))
   if (!user || user.accountDeletionStatus) throwUserError('Sign in required')
-  return user._id
+  return user
 }
 async function linkedAccess(
   ctx: QueryCtx,
@@ -130,7 +131,8 @@ async function beginRecording(
     draftBondfireId?: Id<'bondfires'> | null
   },
 ) {
-  const userId = await requireUser(ctx)
+  const user = await requireUser(ctx)
+  const userId = user._id
   if (!/^[a-f0-9-]{36}$/.test(args.localId)) throwUserError('Invalid recording identifier')
   const existing = await ctx.db
     .query('segmentRecordings')
@@ -155,6 +157,7 @@ async function beginRecording(
   )
   const now = Date.now()
   const recordingId = await ctx.db.insert('segmentRecordings', {
+    aiConsentRevision: aiGrant(user),
     userId,
     localId: args.localId,
     status: 'uploading',
@@ -211,7 +214,7 @@ export const getOwnRecording = query({
 export const playbackDuration = query({
   args: { recordingId: v.id('segmentRecordings') },
   handler: async (ctx, { recordingId }) => {
-    const userId = await requireUser(ctx)
+    const { _id: userId } = await requireUser(ctx)
     const recording = await ctx.db.get(recordingId)
     if (!recording) throwUserError('Video unavailable')
     await linkedAccess(ctx, recording, userId)
@@ -387,7 +390,7 @@ export const receipt = internalMutation({
 export const finish = mutation({
   args: { recordingId: v.id('segmentRecordings'), segmentCount: v.number() },
   handler: async (ctx, args) => {
-    const userId = await requireUser(ctx)
+    const { _id: userId } = await requireUser(ctx)
     const recording = await ctx.db.get(args.recordingId)
     if (!recording || recording.userId !== userId) throw new Error('Forbidden')
     await linkedAccess(ctx, recording, userId)

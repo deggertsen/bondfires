@@ -7,7 +7,7 @@ import {
   speechCues,
   transcriptionWindow,
 } from '../packages/media/src/transcription'
-import { internal } from './_generated/api'
+import { api, internal } from './_generated/api'
 import { readTranscriptBody } from './lib/transcriptBody'
 import schema from './schema'
 import { enqueueTranscription } from './segmentTranscription'
@@ -38,9 +38,13 @@ async function storedTranscript(t: ReturnType<typeof convexTest>) {
 }
 async function setup(t = convexTest(schema, modules), segmentCount = 8) {
   const ids = await t.run(async (ctx) => {
-    const userId = await ctx.db.insert('users', { gender: 'other' })
+    const userId = await ctx.db.insert('users', {
+      gender: 'other',
+      aiConsent: { enabled: true, version: 1, revision: 1, updatedAt: Date.now() },
+    })
     const recordingId = await ctx.db.insert('segmentRecordings', {
       userId,
+      aiConsentRevision: 1,
       localId: 'caption-test',
       status: 'ready',
       segmentCount,
@@ -1415,5 +1419,85 @@ describe('R2 insights source', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1)
     expect(fetchMock.mock.calls[0]?.[0]).toBe('https://openrouter.ai/api/v1/chat/completions')
     expect((await t.run((ctx) => ctx.db.get(bondfireId)))?.summary).toContain('camping')
+  })
+})
+
+describe('AI permission at processing time', () => {
+  it('blocks queued transcription, retries, repairs and titles after withdrawal, even after a new grant', async () => {
+    const { t, userId, recordingId, bondfireId } = await setup()
+    const owner = t.withIdentity({ subject: userId })
+    await t.run(async (ctx) => {
+      await ctx.db.patch(bondfireId, { summary: 'Private discussion' })
+      await ctx.db.insert('videoTranscripts', {
+        bondfireId,
+        segmentRecordingId: recordingId,
+        text: 'A private transcript long enough for processing.',
+        createdAt: Date.now(),
+      })
+    })
+    const send = vi.fn()
+    vi.stubGlobal('fetch', send)
+    vi.stubEnv('OPENROUTER_API_KEY', 'test')
+    vi.stubEnv('MEDIA_WORKER_URL', 'https://example.invalid')
+    vi.stubEnv('MEDIA_WORKER_SECRET', 'test')
+    for (const enabled of [false, true]) {
+      await owner.mutation(api.legal.setAIConsent, { enabled, version: 1 })
+      await t.action(internal.segmentTranscription.run, { recordingId })
+      expect(await t.mutation(internal.segmentTranscription.backfill, {})).toMatchObject({
+        queued: 0,
+      })
+      expect(
+        await t.action(internal.ai.processVideoTranscript, {
+          table: 'bondfires',
+          recordId: bondfireId,
+          segmentRecordingId: recordingId,
+          force: true,
+        }),
+      ).toMatchObject({ processed: false })
+      expect(await t.action(internal.ai.generateThreadTitle, { bondfireId })).toEqual({
+        generated: false,
+      })
+    }
+    expect(send).not.toHaveBeenCalled()
+  })
+
+  it('includes only permitted summaries in a mixed thread and omits profile names', async () => {
+    const { t, bondfireId } = await setup()
+    await t.run(async (ctx) => {
+      await ctx.db.patch(bondfireId, { creatorName: 'Private Name', summary: 'Camping plans' })
+      const userId = await ctx.db.insert('users', { gender: 'other' })
+      const segmentRecordingId = await ctx.db.insert('segmentRecordings', {
+        userId,
+        localId: 'reply',
+        status: 'ready',
+        duration: 4,
+        segmentCount: 1,
+        maxDuration: 60,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      })
+      const responseId = await ctx.db.insert('bondfireVideos', {
+        userId,
+        bondfireId,
+        segmentRecordingId,
+        summary: 'Do not share',
+        sequenceNumber: 1,
+        createdAt: Date.now(),
+      })
+      await ctx.db.patch(segmentRecordingId, { responseId })
+    })
+    const send = vi.fn(async (..._args: Parameters<typeof fetch>) =>
+      Response.json({
+        choices: [{ message: { content: JSON.stringify({ title: 'Camping Weekend' }) } }],
+      }),
+    )
+    vi.stubEnv('OPENROUTER_API_KEY', 'test')
+    vi.stubGlobal('fetch', send)
+    await t.action(internal.ai.generateThreadTitle, { bondfireId })
+    expect(send).toHaveBeenCalledTimes(1)
+    const body = send.mock.calls[0][1]?.body
+    expect(body).toContain('Camping plans')
+    expect(body).not.toContain('Private Name')
+    expect(body).not.toContain('Do not share')
   })
 })

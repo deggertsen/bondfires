@@ -4,6 +4,7 @@ import { useMutation, useQuery } from 'convex/react'
 import { Alert, Linking } from 'react-native'
 import { XStack, YStack } from 'tamagui'
 import { api } from '../../../convex/_generated/api'
+import { AISettings } from './AIConsent'
 
 export function SafetySettings() {
   const blocked = useQuery(api.userSafety.listBlocked)
@@ -48,6 +49,7 @@ export function SafetySettings() {
             <Text>Contact safety</Text>
           </Button>
         </XStack>
+        <AISettings />
         {(blocked ?? []).map((entry) => (
           <XStack key={entry._id} alignItems="center" gap={10}>
             <UserAvatar name={entry.displayName} photoUrl={entry.photoUrl} size={36} />

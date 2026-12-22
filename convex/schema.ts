@@ -188,6 +188,14 @@ export default defineSchema({
     acceptedTermsVersion: v.optional(v.string()),
     acceptedCommunityGuidelinesVersion: v.optional(v.string()),
     legalAcceptedAt: v.optional(v.number()),
+    aiConsent: v.optional(
+      v.object({
+        enabled: v.boolean(),
+        version: v.number(),
+        revision: v.number(),
+        updatedAt: v.number(),
+      }),
+    ),
 
     // Admin-forced subscription tier override for QA and app review.
     // When set, this overrides any store-based subscription in entitlements.
@@ -1326,6 +1334,8 @@ export default defineSchema({
     .index('by_job_external', ['jobId', 'kind', 'externalId'])
     .index('by_job_status', ['jobId', 'status']),
   segmentRecordings: defineTable({
+    // Only new uploads started under a grant can use it. Never backfill this.
+    aiConsentRevision: v.optional(v.number()),
     userId: v.id('users'),
     localId: v.string(),
     bondfireId: v.optional(v.id('bondfires')),

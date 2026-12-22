@@ -41,6 +41,7 @@ checked. Invite codes are bearer capabilities but redemption is authenticated.
 | Account deletion | `accountDeletion.request`, `accountDeletion.status` | Authenticated self; durable deletion includes per-user abuse counters. |
 | Family Connections | `familyConnections.createInvite`, `familyConnections.checkInvite`, `familyConnections.acceptInvite`, `familyConnections.listMine`, `familyConnections.revoke` | Owner creates a single-use high-entropy link; bearer preview exposes consent context; authenticated explicit acceptance grants access to the named Hearth. Blocks deny relationships. |
 | Legal acceptance | `legal.getAcceptanceStatus`, `legal.acceptCurrent` | Authenticated self; exact policy versions are stored server-side. |
+| Optional AI processing | `legal.setAIConsent` | Authenticated self only. The server versions each choice and binds new uploads to the active grant. |
 | Safety controls | `userSafety.block`, `userSafety.unblock`, `userSafety.listBlocked` | Authenticated self; bidirectional enforcement and family revocation. |
 | Moderation | `moderation.getQueue`, `moderation.moderateContent`, `moderation.setUserStatus`, `moderation.reviewReport` | Admin only; actions audited. |
 

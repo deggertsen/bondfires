@@ -9,6 +9,7 @@ import { AppState, StatusBar } from 'react-native'
 import { YStack } from 'tamagui'
 import { api } from '../../../../convex/_generated/api'
 import type { Id } from '../../../../convex/_generated/dataModel'
+import { RecordingAIChoice } from '../../components/AIConsent'
 import { CampSparkPane } from '../../components/create/CampSparkPane'
 import { PreRecordingInviteScreen } from '../../components/create/PreRecordingInviteScreen'
 import { RespondGate } from '../../components/create/RespondGate'
@@ -35,7 +36,9 @@ function AvailableCreateScreen() {
   const { respondTo } = useLocalSearchParams<{ respondTo?: string }>()
   return (
     <RespondGate bondfireId={respondTo}>
-      <EnabledCreateScreen key={respondTo ?? 'create'} />
+      <RecordingAIChoice>
+        <EnabledCreateScreen key={respondTo ?? 'create'} />
+      </RecordingAIChoice>
     </RespondGate>
   )
 }
