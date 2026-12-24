@@ -6,6 +6,7 @@ import {
   endConnection,
   fetchProducts,
   finishTransaction,
+  getAppTransactionIOS,
   getAvailablePurchases,
   initConnection,
   type Product,
@@ -14,6 +15,7 @@ import {
   purchaseErrorListener,
   purchaseUpdatedListener,
   requestPurchase,
+  syncIOS,
 } from 'expo-iap'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Alert, Platform } from 'react-native'
@@ -138,7 +140,11 @@ function getStorePurchaseSyncArgs(purchase: Purchase) {
     storeProductId: purchase.productId,
     storeTransactionId: purchase.transactionId ?? purchase.id,
     storeOriginalTransactionId: getStoreOriginalTransactionId(purchase),
-    storePurchaseToken: purchase.purchaseToken ?? undefined,
+    // iOS supplies a signed JWS here. Apple verification needs only the IDs.
+    storePurchaseToken:
+      getPurchasePlatform(purchase) === 'android'
+        ? (purchase.purchaseToken ?? undefined)
+        : undefined,
     currentPeriodEnd: getPurchaseNumberField(purchase, 'expirationDateIOS'),
     purchasedAt: purchase.transactionDate,
   }
@@ -267,7 +273,8 @@ export function useSubscription(options: UseSubscriptionOptions = {}) {
   const syncAndVerifyStorePurchase = useCallback(
     async (purchase: Purchase) => {
       await prepareStorePurchase()
-      await syncStorePurchase(getStorePurchaseSyncArgs(purchase))
+      if (getPurchasePlatform(purchase) === 'android')
+        await syncStorePurchase(getStorePurchaseSyncArgs(purchase))
       return await verifyStorePurchase(getStorePurchaseVerifyArgs(purchase))
     },
     [prepareStorePurchase, syncStorePurchase, verifyStorePurchase],
@@ -363,7 +370,16 @@ export function useSubscription(options: UseSubscriptionOptions = {}) {
         if (kind === 'subscription' && Platform.OS === 'android' && !offerToken) {
           throw new Error('This store product is not available for purchase yet.')
         }
-        const { accountToken } = await prepareStorePurchase()
+        const { accountToken, sandbox } = await prepareStorePurchase()
+        // A dedicated tester must never see a real purchase sheet. The
+        // backend independently selects and verifies the store environment.
+        if (
+          sandbox &&
+          (Platform.OS !== 'ios' ||
+            (await getAppTransactionIOS())?.environment.toLowerCase() !== 'sandbox')
+        ) {
+          throw new Error('Use the App Review or TestFlight build for this test account.')
+        }
 
         if (kind === 'consumable') {
           await requestPurchase({
@@ -428,7 +444,12 @@ export function useSubscription(options: UseSubscriptionOptions = {}) {
     try {
       await iapConnection.ensureConnected()
       await prepareStorePurchase()
-      const purchases = await getAvailablePurchases({})
+      // Only an explicit user restore should ask StoreKit to sync.
+      if (Platform.OS === 'ios') await syncIOS()
+      const purchases = await getAvailablePurchases({
+        onlyIncludeActiveItemsIOS: true,
+        alsoPublishToEventListenerIOS: false,
+      })
       if (!purchases || purchases.length === 0) {
         subscriptionActions.completeRestore(false)
         Alert.alert('No Purchases Found', "We couldn't find any previous purchases to restore.")
@@ -437,11 +458,26 @@ export function useSubscription(options: UseSubscriptionOptions = {}) {
 
       let highestTier: SubscriptionTier = 'free'
       let syncedPurchaseCount = 0
+      let restoreError: unknown
       for (const p of purchases) {
-        const result = await processPurchase(p, async (purchaseToSync) => {
-          await syncStorePurchase(getStorePurchaseSyncArgs(purchaseToSync))
-          return await verifyStorePurchase(getStorePurchaseVerifyArgs(purchaseToSync))
-        })
+        let result: StorePurchaseSyncResult | null
+        try {
+          if (getPurchasePlatform(p) === 'ios') {
+            // Current StoreKit entitlements are already finished. Verify
+            // subscriptions directly and never restore a consumable.
+            if (mapProductIdToPurchaseKind(p.productId) !== 'subscription') continue
+            result = await verifyStorePurchase(getStorePurchaseVerifyArgs(p))
+          } else {
+            result = await processPurchase(p, async (purchaseToSync) => {
+              await syncStorePurchase(getStorePurchaseSyncArgs(purchaseToSync))
+              return await verifyStorePurchase(getStorePurchaseVerifyArgs(purchaseToSync))
+            })
+          }
+        } catch (error) {
+          // An unrelated or superseded transaction must not mask a valid one.
+          restoreError = error
+          continue
+        }
         if (result && storeStatusUnlocksEntitlements(result.status)) {
           syncedPurchaseCount += 1
         }
@@ -454,7 +490,9 @@ export function useSubscription(options: UseSubscriptionOptions = {}) {
         }
       }
 
+      if (restoreError && !syncedPurchaseCount) throw restoreError
       if (highestTier !== 'free') {
+        subscriptionActions.hidePaywall()
         subscriptionActions.setCurrentTier(highestTier)
         subscriptionActions.completeRestore(true)
         Alert.alert('Purchases Restored', `Your ${highestTier} subscription has been restored.`)

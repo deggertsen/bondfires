@@ -21,6 +21,8 @@ Apple:
   webhook unless this is `production`.
 - `APPLE_IAP_ALLOW_SANDBOX_NOTIFICATIONS`: set to `true` in production only while sandbox
   notification delivery and sandbox/TestFlight purchase verification are intentionally enabled.
+- `APPLE_IAP_SANDBOX_USER_IDS` lists dedicated Convex user IDs separated by commas. An empty list
+  disables test purchases, even in a sandbox deployment. Never put emails or Apple IDs here.
 - `APPLE_BUNDLE_ID` and `APPLE_APP_ID`: the exact App Store application identifiers. The numeric
   Apple app ID is required for production signed-data verification.
 - `APPLE_IAP_KEY_ID`, `APPLE_IAP_ISSUER_ID`, and `APPLE_IAP_PRIVATE_KEY`: an App Store Connect API
@@ -66,6 +68,61 @@ OIDC service account. Separately grant the billing service account access to the
 API and the app in Play Console. The push JWT is verified for Google signature, audience, verified
 email, and exact service-account email before the RTDN body is decoded. RTDN is only a signal: the
 backend always queries `purchases.subscriptionsv2.get` before changing entitlement state.
+
+## Apple App Review and TestFlight
+
+[Apple reviews purchases in the sandbox](https://developer.apple.com/help/app-review/before-submitting-for-review/configure-in-app-purchases).
+Keep production on `APPLE_IAP_ENVIRONMENT=production`. The authenticated Bondfires user ID selects
+one store. A production failure never causes a sandbox retry. The app checks the StoreKit app
+transaction before showing a purchase sheet to a designated reviewer. Apple still verifies the
+purchase, and the server checks the signed environment, bundle, product and account binding.
+
+### Enable in this order
+
+1. Deploy the schema and backend with sandbox access off. **Never enable the flag on the older
+   backend**, which can write sandbox purchases into live billing tables. Check for legacy
+   Sandbox records before rollout. This change does not migrate historical purchases or credits.
+2. Prepare a dedicated, verified Bondfires login for App Review with onboarding complete, no
+   second factor requiring staff assistance, no admin access, no forced tier and no subscription,
+   pack or Kindling history. Use a separate dedicated login for internal TestFlight testing so the
+   reviewer starts on Free. Use private sample content. Billing is isolated on the shared backend,
+   while posts, messages, camps and other ordinary app actions still use live data.
+3. Add only the dedicated IDs to `APPLE_IAP_SANDBOX_USER_IDS` in Convex, then set
+   `APPLE_IAP_ALLOW_SANDBOX_NOTIFICATIONS=true`. Run the internal read-only function
+   `storeBilling:checkAppleSandboxAccount` for each ID with `{"userId":"<Convex user ID>"}`.
+   Require `{"ready":true}` before handing out credentials. This checks account eligibility only.
+4. Verify the Paid Apps Agreement, storefront availability, product IDs, subscription group,
+   review metadata and server API key access in App Store Connect. Configure V2 sandbox delivery
+   at `https://ideal-akita-27.convex.site/store/apple/notifications/sandbox` and send a test.
+   Keep the production endpoint separate. Include the relevant purchases in the submission.
+5. Test the new production-profile build through [TestFlight](https://developer.apple.com/documentation/storekit/testing-at-all-stages-of-development-with-xcode-and-the-sandbox).
+   Sign in with the test login, tap **Profile → Upgrade**, select a plan and confirm the sandbox
+   sheet. Stop if a real charge is presented. Verify the tier and paid creation controls. Relaunch
+   with the same Apple and Bondfires accounts and tap **Profile → Restore** twice. Verify the
+   active plan returns without extra credits. Test cancellation, renewal, expiry, refund and a
+   one-time pack. Restore must skip packs. Confirm no live billing rows or balances changed.
+6. Put the dedicated reviewer login in the App Review sign-in fields. Leave it active throughout
+   review. Never send Apple a developer's Apple Account or sandbox tester credentials.
+
+Suggested review notes
+
+> Sign in with the supplied Bondfires demo account. In Profile, tap Upgrade, select a plan and
+> complete the Apple sandbox purchase. Profile shows the active plan. Tap Restore in Profile
+> using the same account to restore an active subscription. One-time Kindling packs are consumable.
+
+### Isolation and shutdown
+
+Sandbox transactions and credits live in `appleSandboxPurchases` and `appleSandboxKindling`.
+A verified purchase or restore with a matching account token establishes ownership. Notifications
+can refresh existing links only. Duplicate deliveries and stale reads cannot grant extra credits.
+Active subscriptions are rechecked at expiry with bounded retries. These checks do not use live
+event reporting, revenue, reconciliation or downgrade workflows. Test credits cannot claim an
+inactive member's camp. Account deletion removes the test rows separately.
+
+To stop testing, disable `APPLE_IAP_ALLOW_SANDBOX_NOTIFICATIONS` **before** rolling back the
+backend. With the flag off in production, listed accounts lose test access and cannot initiate a
+live purchase. Retire their logins before removing IDs. Removing an ID returns the account to
+ordinary billing and does not convert test data into live purchases.
 
 ## State, retries, and reconciliation
 

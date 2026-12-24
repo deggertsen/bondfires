@@ -67,7 +67,7 @@ checked. Invite codes are bearer capabilities but redemption is authenticated.
 # Billing additions
 
 - `storeBilling.billingHealth`: authenticated admin only; bounded, redacted operational counters.
-- `storeBillingActions.prepareStorePurchase`: authenticated, non-deleting account; creates only a server-generated store binding, never an entitlement.
+- `storeBillingActions.prepareStorePurchase`: authenticated, non-deleting account; checks dedicated test account eligibility and returns a server-generated store binding and sandbox status. It grants no entitlement.
 
 ## Segmented video
 

@@ -77,6 +77,7 @@ function getEffectiveTier(
 
   return (userSubscriptions ?? []).reduce<SubscriptionTier>((highest, subscription) => {
     const isActive =
+      subscription.storeEnvironment !== 'Sandbox' &&
       subscription.verificationStatus === 'verified' &&
       (subscription.status === 'active' || subscription.status === 'trialing') &&
       (!subscription.currentPeriodEnd || subscription.currentPeriodEnd > now)

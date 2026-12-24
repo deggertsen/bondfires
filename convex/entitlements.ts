@@ -21,6 +21,8 @@ import type { Doc, Id } from './_generated/dataModel'
 import type { MutationCtx, QueryCtx } from './_generated/server'
 import { burnKindlingForCamp, computeKindlingBalance } from './campKindling'
 import { throwUserError } from './errors'
+import { usesAppleSandbox } from './lib/storeBillingPolicy'
+import { sandboxSubscription } from './storeBilling'
 
 // ---------------------------------------------------------------------------
 // Types
@@ -99,6 +101,7 @@ export function activeTierFromSubscriptions(
 ): SubscriptionTier {
   const activeSubscriptions = subscriptions.filter(
     (sub) =>
+      sub.storeEnvironment !== 'Sandbox' &&
       sub.verificationStatus === 'verified' &&
       (sub.status === 'active' || sub.status === 'trialing') &&
       (!sub.currentPeriodEnd || sub.currentPeriodEnd > now),
@@ -139,7 +142,9 @@ export async function getEntitlementSubscriptionTier(
     return user.forcedTier
   }
 
-  return await getActiveSubscriptionTier(ctx, userId)
+  const tier = await getActiveSubscriptionTier(ctx, userId)
+  if (tier !== 'free' || !usesAppleSandbox(userId)) return tier
+  return (await sandboxSubscription(ctx, userId))?.tier ?? 'free'
 }
 
 /**
@@ -316,11 +321,7 @@ export async function assertCanCreatePublicCamp(
   // The calling mutation (createPublicCamp) will also call burnKindling
   // which enforces balance ≥ 1. We do a lightweight balance check here to
   // give an earlier, clearer error message.
-  const transactions = await ctx.db
-    .query('campSlotTransactions')
-    .withIndex('by_user', (q) => q.eq('userId', userId))
-    .collect()
-  const balance = transactions.reduce((sum, tx) => sum + tx.amount, 0)
+  const balance = await computeKindlingBalance(ctx, userId)
 
   if (balance < 1) {
     throwUserError('You need at least 1 kindling to create a public camp')

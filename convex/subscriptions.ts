@@ -18,10 +18,14 @@ import {
 } from './entitlements'
 import {
   assertStoreAccountOwnership,
+  isAppleSandboxAccount,
+  kindlingLedger,
   nextStoreSyncAt,
   type StoreLifecycleState,
   selectStoreRecordForUser,
+  usesAppleSandbox,
 } from './lib/storeBillingPolicy'
+import { assertDedicatedSandboxAccount, sandboxSubscription } from './storeBilling'
 
 type SubscriptionPlatform = 'ios' | 'android'
 type StorePurchaseKind = 'subscription' | 'consumable'
@@ -229,7 +233,10 @@ async function findExistingSubscription(
         q.eq('storeOriginalTransactionId', args.storeOriginalTransactionId),
       )
       .collect()
-    const byOriginalTransaction = selectStoreRecordForUser(byOriginalTransactions, args.userId)
+    const byOriginalTransaction = selectStoreRecordForUser(
+      byOriginalTransactions.filter((row) => row.storeEnvironment !== 'Sandbox'),
+      args.userId,
+    )
     if (byOriginalTransaction) return byOriginalTransaction
   }
 
@@ -240,7 +247,10 @@ async function findExistingSubscription(
         q.eq('storePurchaseToken', args.storePurchaseToken),
       )
       .collect()
-    const byPurchaseToken = selectStoreRecordForUser(byPurchaseTokens, args.userId)
+    const byPurchaseToken = selectStoreRecordForUser(
+      byPurchaseTokens.filter((row) => row.storeEnvironment !== 'Sandbox'),
+      args.userId,
+    )
     if (byPurchaseToken) return byPurchaseToken
   }
 
@@ -252,7 +262,9 @@ async function findExistingSubscription(
 
   return (
     pendingSubscriptions.find(
-      (subscription) => subscription.storeProductId === args.storeProductId,
+      (subscription) =>
+        subscription.storeEnvironment !== 'Sandbox' &&
+        subscription.storeProductId === args.storeProductId,
     ) ?? null
   )
 }
@@ -350,13 +362,17 @@ export const current = query({
       .collect()
     const activeSubscriptions = subscriptions.filter(
       (subscription) =>
+        subscription.storeEnvironment !== 'Sandbox' &&
         subscription.verificationStatus === 'verified' &&
         (subscription.status === 'active' || subscription.status === 'trialing') &&
         (!subscription.currentPeriodEnd || subscription.currentPeriodEnd > now),
     )
     const subscription =
-      activeSubscriptions.sort((left, right) => TIER_RANK[right.tier] - TIER_RANK[left.tier])[0] ??
-      null
+      usesAppleSandbox(userId) && !activeSubscriptions.length
+        ? await sandboxSubscription(ctx, userId)
+        : (activeSubscriptions.sort(
+            (left, right) => TIER_RANK[right.tier] - TIER_RANK[left.tier],
+          )[0] ?? null)
     const pendingStorePurchaseCount =
       subscriptions.filter(
         (subscription) =>
@@ -372,7 +388,7 @@ export const current = query({
 
     // Compute kindling balance from ledger
     const kindlingTransactions = await ctx.db
-      .query('campSlotTransactions')
+      .query(kindlingLedger(userId))
       .withIndex('by_user', (q) => q.eq('userId', userId))
       .collect()
     const kindlingBalance = kindlingTransactions.reduce((sum, tx) => sum + tx.amount, 0)
@@ -427,6 +443,15 @@ export const syncStorePurchase = mutation({
 
     assertStoreIdentifiers(args)
 
+    // iOS only writes after Apple has verified the environment and ownership.
+    // Old clients still call this endpoint before verification.
+    if (args.platform === 'ios')
+      return {
+        tier: await getEntitlementSubscriptionTier(ctx, userId),
+        kind,
+        status: 'pending_verification',
+      }
+    if (isAppleSandboxAccount(userId)) throw new Error('Sandbox accounts require Apple purchases')
     if (await wasRetainedForDeletedAccount(ctx, args)) {
       throw new Error('This store purchase belonged to a deleted account and cannot be reused')
     }
@@ -552,6 +577,13 @@ export const applyStorePurchaseVerification = internalMutation({
     linkedPurchaseToken: v.optional(v.string()),
   },
   handler: async (ctx, args): Promise<{ tier: SubscriptionTier; status: StoreSyncStatus }> => {
+    if (
+      args.storeEnvironment === 'Sandbox' ||
+      (args.platform === 'ios' && args.storeEnvironment !== 'Production') ||
+      isAppleSandboxAccount(args.userId)
+    ) {
+      throw new Error('Production billing environment mismatch')
+    }
     assertStoreProductMatchesKind(args.storeProductId, args.kind)
 
     const user = await ctx.db.get(args.userId)
@@ -874,12 +906,15 @@ export const verifyStorePurchase = action({
     }
 
     assertStoreIdentifiers(args)
+    if (isAppleSandboxAccount(userId) && (args.platform !== 'ios' || !usesAppleSandbox(userId)))
+      throw new Error('Sandbox accounts require Apple purchases')
 
     try {
       const storeReadStartedAt = Date.now()
       const verification =
         args.platform === 'ios'
           ? await ctx.runAction(internal.storeBillingActions.verifyApplePurchase, {
+              userId,
               kind,
               storeProductId: args.storeProductId,
               storeTransactionId: args.storeTransactionId,
@@ -892,6 +927,16 @@ export const verifyStorePurchase = action({
             })
 
       assertStoreProductMatchesKind(verification.storeProductId, kind)
+      if (verification.storeEnvironment === 'Sandbox') {
+        if (args.platform !== 'ios') throw new Error('Unexpected store environment')
+        const result = await ctx.runMutation(internal.subscriptions.applySandboxPurchase, {
+          userId,
+          kind,
+          storeReadStartedAt,
+          ...verification,
+        })
+        return { ...result, kind }
+      }
       // Legacy ownership must refer to the purchase the provider actually
       // verified, never a client-selected record belonging to this user.
       const ownership = await ctx.runQuery(internal.storeBilling.getVerificationContext, {
@@ -933,14 +978,15 @@ export const verifyStorePurchase = action({
         status: result.status,
       }
     } catch (error) {
-      await ctx.runMutation(internal.subscriptions.markStorePurchaseVerificationFailed, {
-        userId,
-        kind,
-        storeProductId: args.storeProductId,
-        storeTransactionId: args.storeTransactionId,
-        storeOriginalTransactionId: args.storeOriginalTransactionId,
-        storePurchaseToken: args.storePurchaseToken,
-      })
+      if (args.platform === 'android')
+        await ctx.runMutation(internal.subscriptions.markStorePurchaseVerificationFailed, {
+          userId,
+          kind,
+          storeProductId: args.storeProductId,
+          storeTransactionId: args.storeTransactionId,
+          storeOriginalTransactionId: args.storeOriginalTransactionId,
+          storePurchaseToken: args.storePurchaseToken,
+        })
       throw error
     }
   },
@@ -955,5 +1001,117 @@ export const processExpiredReclaims = internalMutation({
       `Reclaim processed: ${result.campsTransferred} transferred, ${result.campsArchived} archived`,
     )
     return result
+  },
+})
+
+// Only server-verified Apple data reaches this mutation. No production lookup,
+// fallback to a pending claim, camp lifecycle mutation or production ledger.
+export const applySandboxPurchase = internalMutation({
+  args: {
+    userId: v.id('users'),
+    kind: storePurchaseKindValidator,
+    storeEnvironment: v.string(),
+    storeProductId: v.string(),
+    storeOriginalTransactionId: v.optional(v.string()),
+    storeTransactionId: v.optional(v.string()),
+    verifiedAccountToken: v.optional(v.string()),
+    currentPeriodEnd: v.optional(v.number()),
+    status: storeStatusValidator,
+    storeState: storeLifecycleValidator,
+    willRenew: v.boolean(),
+    storeReadStartedAt: v.number(),
+    lastEventAt: v.optional(v.number()),
+  },
+  handler: async (ctx, args): Promise<{ tier: SubscriptionTier; status: StoreSyncStatus }> => {
+    const {
+      userId,
+      storeProductId,
+      storeTransactionId: transactionId,
+      storeOriginalTransactionId: originalId,
+    } = args
+    if (
+      args.storeEnvironment !== 'Sandbox' ||
+      !usesAppleSandbox(userId) ||
+      !transactionId ||
+      !originalId
+    )
+      throw new Error('Sandbox purchase unavailable')
+    assertStoreProductMatchesKind(storeProductId, args.kind)
+    const user = await ctx.db.get(userId)
+    if (!user?.storeAccountToken) throw new Error('Sandbox account unavailable')
+    await assertDedicatedSandboxAccount(ctx, user)
+    const existing = await ctx.db
+      .query('appleSandboxPurchases')
+      .withIndex('by_original', (q) => q.eq('originalId', originalId))
+      .unique()
+    if (existing && (existing.userId !== userId || existing.kind !== args.kind))
+      throw new Error('Sandbox purchase ownership mismatch')
+    assertStoreAccountOwnership({
+      expectedAccountToken: user.storeAccountToken.toLowerCase(),
+      verifiedAccountToken: args.verifiedAccountToken?.toLowerCase(),
+      alreadyVerifiedForUser: !!existing,
+    })
+    const now = Date.now()
+    const active = statusUnlocksEntitlements(args.status)
+    if (
+      args.kind === 'subscription' &&
+      active &&
+      (!args.currentPeriodEnd || args.currentPeriodEnd <= now)
+    )
+      throw new Error('Sandbox subscription missing valid expiry')
+    if (
+      existing &&
+      (existing.readStartedAt > args.storeReadStartedAt ||
+        (args.lastEventAt !== undefined && (existing.lastEventAt ?? 0) >= args.lastEventAt) ||
+        (existing.transactionId === transactionId &&
+          ['refunded', 'revoked'].includes(existing.storeState)))
+    ) {
+      return { tier: await getEntitlementSubscriptionTier(ctx, userId), status: existing.status }
+    }
+    const tier = getTierForStoreProduct(storeProductId) ?? 'free'
+    const fields = {
+      userId,
+      originalId,
+      transactionId,
+      kind: args.kind,
+      tier,
+      storeProductId,
+      status: args.status,
+      storeState: args.storeState,
+      currentPeriodEnd: args.currentPeriodEnd,
+      willRenew: args.willRenew,
+      readStartedAt: args.storeReadStartedAt,
+      lastEventAt: args.lastEventAt ?? existing?.lastEventAt,
+      createdAt: existing?.createdAt ?? now,
+    }
+    if (existing) await ctx.db.patch(existing._id, fields)
+    else await ctx.db.insert('appleSandboxPurchases', fields)
+    if (args.kind === 'consumable') {
+      if (
+        existing &&
+        (existing.transactionId !== transactionId || existing.storeProductId !== storeProductId)
+      )
+        throw new Error('Sandbox pack mismatch')
+      const delta =
+        Number(active) - Number(!!existing && statusUnlocksEntitlements(existing.status))
+      if (delta)
+        await ctx.db.insert('appleSandboxKindling', {
+          userId,
+          type: delta > 0 ? 'slot_credit' : 'refund',
+          amount: delta * getKindlingQuantityForProduct(storeProductId),
+          createdAt: now,
+        })
+    } else {
+      if (active && tier === 'pro')
+        await ctx.runMutation(internal.campKindling.grantMonthlyKindling, { userId })
+      if (active && args.currentPeriodEnd && existing?.currentPeriodEnd !== args.currentPeriodEnd) {
+        await ctx.scheduler.runAt(
+          args.currentPeriodEnd + 1000,
+          internal.storeBillingActions.refreshSandboxSubscription,
+          { originalId, expectedEnd: args.currentPeriodEnd },
+        )
+      }
+    }
+    return { tier: await getEntitlementSubscriptionTier(ctx, userId), status: args.status }
   },
 })

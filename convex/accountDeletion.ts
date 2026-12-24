@@ -997,6 +997,14 @@ export const cleanupUserBatch = internalMutation({
 
     if (stage === 'subscriptions' || stage === 'consumable_purchases') {
       if (stage === 'subscriptions') {
+        for (const table of ['appleSandboxPurchases', 'appleSandboxKindling'] as const) {
+          const sandboxRows = await ctx.db
+            .query(table)
+            .withIndex('by_user', (q) => q.eq('userId', userId))
+            .take(BATCH_SIZE)
+          for (const row of sandboxRows) await ctx.db.delete(row._id)
+          if (sandboxRows.length === BATCH_SIZE) return { completed: false }
+        }
         const purchases = await ctx.db
           .query('subscriptions')
           .withIndex('by_user', (q) => q.eq('userId', userId))

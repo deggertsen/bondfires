@@ -4,7 +4,7 @@
  * Every active Pro-created camp (public or private) consumes 1 kindling per month.
  * Pro users get 3 free kindling per month on their billing date. Extra kindling
  * packs are purchasable as consumable IAPs. All kindling movements are recorded
- * in the existing immutable ledger (campSlotTransactions table) and balance is
+ * in the selected immutable ledger (live or Apple sandbox) and balance is
  * always computed, never stored.
  *
  * Balance formula: SUM(positive amounts) − SUM(negative amounts)
@@ -19,6 +19,7 @@ import { internalMutation, internalQuery, query } from './_generated/server'
 import { auth } from './auth'
 import { getEntitlementSubscriptionTier, TIER_RANK } from './entitlements'
 import { throwUserError } from './errors'
+import { isAppleSandboxAccount, kindlingLedger, usesAppleSandbox } from './lib/storeBillingPolicy'
 
 const kindlingCreditMetadataValidator = v.object({
   consumablePurchaseId: v.id('consumablePurchases'),
@@ -45,7 +46,7 @@ export async function computeKindlingBalance(
   userId: Id<'users'>,
 ): Promise<number> {
   const transactions = await ctx.db
-    .query('campSlotTransactions')
+    .query(kindlingLedger(userId))
     .withIndex('by_user', (q) => q.eq('userId', userId))
     .collect()
 
@@ -151,6 +152,7 @@ async function getBestActiveProSubscription(
     subscriptions
       .filter(
         (sub) =>
+          sub.storeEnvironment !== 'Sandbox' &&
           sub.verificationStatus === 'verified' &&
           (sub.status === 'active' || sub.status === 'trialing') &&
           (!sub.currentPeriodEnd || sub.currentPeriodEnd > now) &&
@@ -174,7 +176,7 @@ async function consumptionExistsForPeriod(
   periodEnd: number,
 ): Promise<boolean> {
   const transactions = await ctx.db
-    .query('campSlotTransactions')
+    .query(kindlingLedger(userId))
     .withIndex('by_user_camp', (q) => q.eq('userId', userId).eq('campId', campId))
     .filter((q) => q.eq(q.field('type'), 'monthly_consumption'))
     .collect()
@@ -198,7 +200,7 @@ async function grantExistsForPeriod(
   periodEnd: number,
 ): Promise<boolean> {
   const transactions = await ctx.db
-    .query('campSlotTransactions')
+    .query(kindlingLedger(userId))
     .withIndex('by_user', (q) => q.eq('userId', userId))
     .filter((q) => q.eq(q.field('type'), 'monthly_grant'))
     .collect()
@@ -242,7 +244,7 @@ export async function burnKindlingForCamp(
     return { newBalance: balance, alreadyConsumed: false, insufficientKindling: true as const }
   }
 
-  await ctx.db.insert('campSlotTransactions', {
+  await ctx.db.insert(kindlingLedger(args.userId), {
     userId: args.userId,
     type: 'monthly_consumption',
     amount: -1,
@@ -269,7 +271,7 @@ export const getKindlingBalance = query({
     }
 
     const transactions = await ctx.db
-      .query('campSlotTransactions')
+      .query(kindlingLedger(userId))
       .withIndex('by_user', (q) => q.eq('userId', userId))
       .order('desc')
       .collect()
@@ -294,7 +296,7 @@ export async function getKindlingUsageSummaryForUser(ctx: QueryCtx, userId: Id<'
 
   // Full transaction history
   const transactions = await ctx.db
-    .query('campSlotTransactions')
+    .query(kindlingLedger(userId))
     .withIndex('by_user', (q) => q.eq('userId', userId))
     .order('desc')
     .collect()
@@ -379,7 +381,7 @@ export const internalGetKindlingBalance = internalQuery({
   args: { userId: v.id('users') },
   handler: async (ctx, args) => {
     const transactions = await ctx.db
-      .query('campSlotTransactions')
+      .query(kindlingLedger(args.userId))
       .withIndex('by_user', (q) => q.eq('userId', args.userId))
       .collect()
 
@@ -425,6 +427,7 @@ export const creditKindlingPurchase = internalMutation({
     metadata: v.optional(kindlingCreditMetadataValidator),
   },
   handler: async (ctx, args) => {
+    if (isAppleSandboxAccount(args.userId)) throw new Error('Live purchase credit unavailable')
     if (!Number.isInteger(args.kindlingCount) || args.kindlingCount <= 0) {
       throw new Error('kindlingCount must be a positive integer')
     }
@@ -477,7 +480,7 @@ export const grantMonthlyKindling = internalMutation({
 
     const balance = await computeKindlingBalance(ctx, args.userId)
 
-    await ctx.db.insert('campSlotTransactions', {
+    await ctx.db.insert(kindlingLedger(args.userId), {
       userId: args.userId,
       type: 'monthly_grant',
       amount: MONTHLY_PRO_KINDLING_GRANT,
@@ -528,7 +531,11 @@ export const burnDailyCampKindling = internalMutation({
     let adminExempt = 0
 
     for (const camp of activePublicCamps) {
-      if (!camp.ownerId) {
+      // A paused review account must never start billing the live ledger.
+      if (
+        !camp.ownerId ||
+        (isAppleSandboxAccount(camp.ownerId) && !usesAppleSandbox(camp.ownerId))
+      ) {
         skipped++
         continue
       }
@@ -573,7 +580,7 @@ export const burnDailyCampKindling = internalMutation({
 
         if (result.insufficientKindling) {
           const gracePeriodEnd = now + GRACE_PERIOD_MS
-          await ctx.db.insert('campSlotTransactions', {
+          await ctx.db.insert(kindlingLedger(ownerId), {
             userId: ownerId,
             type: 'grace_period_entry',
             amount: 0,
@@ -632,6 +639,7 @@ export const grantDailyProKindling = internalMutation({
     const proUserIds = new Set<Id<'users'>>()
     for (const sub of allSubscriptions) {
       if (
+        sub.storeEnvironment !== 'Sandbox' &&
         sub.verificationStatus === 'verified' &&
         (sub.status === 'active' || sub.status === 'trialing') &&
         (!sub.currentPeriodEnd || sub.currentPeriodEnd > now) &&
@@ -670,7 +678,7 @@ export const grantDailyProKindling = internalMutation({
         continue
       }
 
-      await ctx.db.insert('campSlotTransactions', {
+      await ctx.db.insert(kindlingLedger(userId), {
         userId,
         type: 'monthly_grant',
         amount: MONTHLY_PRO_KINDLING_GRANT,

@@ -23,6 +23,7 @@ import {
   matchesAppleOriginalTransaction,
   parseGooglePubSubEnvelope,
   type StoreLifecycleResult,
+  usesAppleSandbox,
   validateAppleApplication,
 } from './lib/storeBillingPolicy'
 
@@ -101,8 +102,9 @@ function configuredAppleEnvironment(): AppleEnvironmentName {
 }
 
 function reconciliationAppleEnvironment(storeEnvironment?: string): AppleEnvironmentName {
-  if (storeEnvironment === Environment.SANDBOX) return 'sandbox'
-  return configuredAppleEnvironment()
+  if (storeEnvironment === Environment.SANDBOX)
+    throw new SafeBillingError('legacy_sandbox_record', 400, false)
+  return 'production' as const
 }
 
 function appleConfiguration(environmentName: AppleEnvironmentName) {
@@ -192,6 +194,11 @@ async function fetchAppleSubscription(
       const renewal = item.signedRenewalInfo
         ? await config.verifier.verifyAndDecodeRenewalInfo(item.signedRenewalInfo)
         : undefined
+      if (
+        transaction.environment !== config.environment ||
+        transaction.bundleId !== config.bundleId
+      )
+        throw new SafeBillingError('apple_transaction_mismatch', 400, false)
       if (!transaction.productId || !transaction.originalTransactionId) continue
       if (
         !matchesAppleOriginalTransaction(
@@ -231,8 +238,9 @@ async function fetchAppleSubscription(
     storeProductId: candidateProductId,
     storeTransactionId: candidate.transaction.transactionId,
     storeOriginalTransactionId: candidate.transaction.originalTransactionId,
-    verifiedAccountToken:
-      candidate.transaction.appAccountToken ?? candidate.renewal?.appAccountToken,
+    verifiedAccountToken: (
+      candidate.transaction.appAccountToken ?? candidate.renewal?.appAccountToken
+    )?.toLowerCase(),
     storeEnvironment: config.environment,
   }
 }
@@ -265,7 +273,13 @@ async function verifyAppleTransaction(args: {
   const transaction = await config.verifier.verifyAndDecodeTransaction(
     response.signedTransactionInfo,
   )
-  if (transaction.productId !== args.storeProductId || transaction.type !== 'Consumable') {
+  if (
+    transaction.environment !== config.environment ||
+    transaction.bundleId !== config.bundleId ||
+    transaction.transactionId !== args.transactionId ||
+    transaction.productId !== args.storeProductId ||
+    transaction.type !== 'Consumable'
+  ) {
     throw new SafeBillingError('apple_product_mismatch', 400, false)
   }
   const refunded = transaction.revocationDate !== undefined
@@ -276,7 +290,7 @@ async function verifyAppleTransaction(args: {
     storeProductId: transaction.productId,
     storeTransactionId: transaction.transactionId,
     storeOriginalTransactionId: transaction.originalTransactionId ?? transaction.transactionId,
-    verifiedAccountToken: transaction.appAccountToken,
+    verifiedAccountToken: transaction.appAccountToken?.toLowerCase(),
     storeEnvironment: config.environment,
   }
 }
@@ -460,7 +474,7 @@ async function applyVerifiedSubscription(
 
 export const prepareStorePurchase = action({
   args: {},
-  handler: async (ctx): Promise<{ accountToken: string }> => {
+  handler: async (ctx): Promise<{ accountToken: string; sandbox: boolean }> => {
     const userId = await auth.getUserId(ctx)
     if (!userId) throw new Error('Not authenticated')
     const accountToken: string = await ctx.runMutation(
@@ -470,12 +484,13 @@ export const prepareStorePurchase = action({
         candidate: randomUUID(),
       },
     )
-    return { accountToken }
+    return { accountToken, sandbox: usesAppleSandbox(userId) }
   },
 })
 
 export const verifyApplePurchase = internalAction({
   args: {
+    userId: v.id('users'),
     kind: v.union(v.literal('subscription'), v.literal('consumable')),
     storeProductId: v.string(),
     storeTransactionId: v.optional(v.string()),
@@ -484,32 +499,17 @@ export const verifyApplePurchase = internalAction({
   handler: async (_ctx, args) => {
     const { transactionId, expectedOriginalTransactionId } = appleVerificationIdentifiers(args)
     if (!transactionId) throw new Error('Apple verification requires a transaction identifier')
-    const configuredEnvironment = configuredAppleEnvironment()
+    // Choose one endpoint from the authenticated account. A production
+    // failure (including network/configuration errors) never switches stores.
     try {
       return await verifyAppleTransaction({
         transactionId,
         expectedOriginalTransactionId,
         storeProductId: args.storeProductId,
         kind: args.kind,
-        environmentName: configuredEnvironment,
+        environmentName: usesAppleSandbox(args.userId) ? 'sandbox' : 'production',
       })
     } catch (error) {
-      if (
-        configuredEnvironment === 'production' &&
-        process.env.APPLE_IAP_ALLOW_SANDBOX_NOTIFICATIONS === 'true'
-      ) {
-        try {
-          return await verifyAppleTransaction({
-            transactionId,
-            expectedOriginalTransactionId,
-            storeProductId: args.storeProductId,
-            kind: args.kind,
-            environmentName: 'sandbox',
-          })
-        } catch (sandboxError) {
-          throw safeFailure(sandboxError)
-        }
-      }
       throw safeFailure(error)
     }
   },
@@ -558,14 +558,60 @@ export const processAppleNotification = internalAction({
         throw new SafeBillingError('apple_notification_malformed', 400, false)
       }
       if (notification.data) validateAppleResponse(config, notification.data)
-      eventKey = `apple:${notification.version}:${notification.notificationUUID}`
+
       const transaction = notification.data?.signedTransactionInfo
         ? await config.verifier.verifyAndDecodeTransaction(notification.data.signedTransactionInfo)
         : undefined
       if (notification.data?.signedRenewalInfo) {
         await config.verifier.verifyAndDecodeRenewalInfo(notification.data.signedRenewalInfo)
       }
+      if (
+        transaction &&
+        (transaction.environment !== config.environment || transaction.bundleId !== config.bundleId)
+      )
+        throw new SafeBillingError('apple_transaction_mismatch', 400, false)
       const originalTransactionId = transaction?.originalTransactionId
+      if (args.environment === 'sandbox') {
+        if (notification.notificationType === 'TEST') return { ok: true, status: 'test' }
+        if (!transaction || !originalTransactionId) return { ok: true, status: 'non_subscription' }
+        // Notifications cannot establish ownership. Only a verified purchase
+        // or restore can link the sandbox transaction to an account.
+        const row = await ctx.runQuery(internal.storeBilling.getSandboxPurchase, {
+          originalId: originalTransactionId,
+        })
+        if (!row) return { ok: true, status: 'accepted_unmatched' }
+        if (
+          notification.signedDate &&
+          row.lastEventAt &&
+          notification.signedDate <= row.lastEventAt
+        )
+          return { ok: true, status: 'duplicate' }
+        const storeReadStartedAt = Date.now()
+        const verified =
+          row.kind === 'subscription'
+            ? await fetchAppleSubscription(
+                originalTransactionId,
+                'sandbox',
+                String(notification.notificationType),
+                originalTransactionId,
+                transaction.transactionId,
+              )
+            : await verifyAppleTransaction({
+                transactionId: row.transactionId,
+                kind: 'consumable',
+                storeProductId: row.storeProductId,
+                environmentName: 'sandbox',
+              })
+        await ctx.runMutation(internal.subscriptions.applySandboxPurchase, {
+          userId: row.userId,
+          kind: row.kind,
+          ...verified,
+          storeReadStartedAt,
+          lastEventAt: notification.signedDate,
+        })
+        return { ok: true, status: 'processed' }
+      }
+      eventKey = `apple:${notification.version}:${notification.notificationUUID}`
       const claim: EventClaim = await ctx.runMutation(internal.storeBilling.claimEvent, {
         eventKey,
         platform: 'ios',
@@ -810,5 +856,45 @@ export const reconcileSubscriptions = internalAction({
       await ctx.scheduler.runAfter(1_000, internal.storeBillingActions.reconcileSubscriptions, args)
     }
     return { selected: subscriptions.length, processed, failed }
+  },
+})
+
+// Sandbox renewals can be minutes apart. Refresh at the verified boundary,
+// independently of production's six-hour reconciliation batch.
+export const refreshSandboxSubscription = internalAction({
+  args: { originalId: v.string(), expectedEnd: v.number(), attempt: v.optional(v.number()) },
+  handler: async (ctx, args): Promise<void> => {
+    const row = await ctx.runQuery(internal.storeBilling.getSandboxPurchase, {
+      originalId: args.originalId,
+    })
+    if (
+      row?.kind !== 'subscription' ||
+      row.currentPeriodEnd !== args.expectedEnd ||
+      !['active', 'trialing'].includes(row.status)
+    )
+      return
+    try {
+      const storeReadStartedAt = Date.now()
+      const verified = await fetchAppleSubscription(
+        args.originalId,
+        'sandbox',
+        undefined,
+        args.originalId,
+      )
+      await ctx.runMutation(internal.subscriptions.applySandboxPurchase, {
+        userId: row.userId,
+        kind: 'subscription',
+        ...verified,
+        storeReadStartedAt,
+      })
+    } catch {
+      const attempt = args.attempt ?? 0
+      if (attempt < 3)
+        await ctx.scheduler.runAfter(
+          5000 * 2 ** attempt,
+          internal.storeBillingActions.refreshSandboxSubscription,
+          { ...args, attempt: attempt + 1 },
+        )
+    }
   },
 })

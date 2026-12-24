@@ -1,16 +1,51 @@
 import { v } from 'convex/values'
 import { internal } from './_generated/api'
-import { internalMutation, internalQuery, query } from './_generated/server'
+import type { Doc, Id } from './_generated/dataModel'
+import { internalMutation, internalQuery, type QueryCtx, query } from './_generated/server'
 import { auth } from './auth'
 import {
   boundedReconciliationLimit,
   canClaimStoreEvent,
+  isAppleSandboxAccount,
   nextStoreSyncAt,
+  usesAppleSandbox,
 } from './lib/storeBillingPolicy'
 
 const EVENT_RETENTION_MS = 90 * 24 * 60 * 60 * 1_000
 
 const platformValidator = v.union(v.literal('ios'), v.literal('android'))
+
+export async function assertDedicatedSandboxAccount(ctx: QueryCtx, user: Doc<'users'>) {
+  const userId = user._id
+  if (
+    !usesAppleSandbox(userId) ||
+    user.accountDeletionStatus ||
+    user.forcedTier ||
+    user.isAdmin ||
+    user.role === 'admin'
+  )
+    throw new Error('Sandbox account unavailable')
+  for (const table of ['subscriptions', 'consumablePurchases', 'campSlotTransactions'] as const) {
+    if (
+      await ctx.db
+        .query(table)
+        .withIndex('by_user', (q) => q.eq('userId', userId))
+        .first()
+    )
+      throw new Error('Sandbox billing requires a dedicated account')
+  }
+}
+
+// Operators can preflight an ID before giving a reviewer the login.
+export const checkAppleSandboxAccount = internalQuery({
+  args: { userId: v.id('users') },
+  handler: async (ctx, { userId }) => {
+    const user = await ctx.db.get(userId)
+    if (!user) throw new Error('Account unavailable')
+    await assertDedicatedSandboxAccount(ctx, user)
+    return { ready: true }
+  },
+})
 
 export const setStoreAccountTokenIfMissing = internalMutation({
   args: { userId: v.id('users'), candidate: v.string() },
@@ -22,6 +57,7 @@ export const setStoreAccountTokenIfMissing = internalMutation({
     }
     const user = await ctx.db.get(args.userId)
     if (!user || user.accountDeletionStatus) throw new Error('Account unavailable')
+    if (isAppleSandboxAccount(args.userId)) await assertDedicatedSandboxAccount(ctx, user)
     if (user.storeAccountToken) return user.storeAccountToken
     await ctx.db.patch(args.userId, { storeAccountToken: args.candidate })
     return args.candidate
@@ -51,6 +87,7 @@ export const getVerificationContext = internalQuery({
                 .collect()
             ).find(
               (record) =>
+                record.storeEnvironment !== 'Sandbox' &&
                 record.userId === args.userId &&
                 (record.verificationStatus === 'verified' ||
                   record.verificationStatus === 'refunded'),
@@ -65,6 +102,7 @@ export const getVerificationContext = internalQuery({
                   .collect()
               ).find(
                 (record) =>
+                  record.storeEnvironment !== 'Sandbox' &&
                   record.userId === args.userId &&
                   (record.verificationStatus === 'verified' ||
                     record.verificationStatus === 'refunded'),
@@ -135,6 +173,7 @@ export const findSubscriptionForStoreSubject = internalQuery({
       subscriptions.find(
         (subscription) =>
           subscription.platform === args.platform &&
+          subscription.storeEnvironment !== 'Sandbox' &&
           (subscription.verificationStatus === 'verified' ||
             subscription.verificationStatus === 'refunded'),
       ) ?? null
@@ -316,5 +355,39 @@ export const billingHealth = query({
             subscription.nextStoreSyncAt === undefined || subscription.nextStoreSyncAt <= now,
         ),
     }
+  },
+})
+
+// The sandbox never takes part in production revenue, reconciliation,
+// retention, camp transfers or subscription downgrade processing.
+export async function sandboxSubscription(ctx: QueryCtx, userId: Id<'users'>) {
+  if (!usesAppleSandbox(userId)) return null
+  const rows = await ctx.db
+    .query('appleSandboxPurchases')
+    .withIndex('by_user', (q) => q.eq('userId', userId).eq('kind', 'subscription'))
+    .collect()
+  const rank = { free: 0, plus: 1, premium: 2, pro: 3 }
+  return (
+    rows
+      .filter(
+        (row) =>
+          (row.status === 'active' || row.status === 'trialing') &&
+          row.currentPeriodEnd !== undefined &&
+          row.currentPeriodEnd > Date.now(),
+      )
+      .sort((a, b) => rank[b.tier] - rank[a.tier])[0] ?? null
+  )
+}
+
+export const getSandboxPurchase = internalQuery({
+  args: { originalId: v.string() },
+  handler: async (ctx, { originalId }) => {
+    const row = await ctx.db
+      .query('appleSandboxPurchases')
+      .withIndex('by_original', (q) => q.eq('originalId', originalId))
+      .unique()
+    if (!row || !usesAppleSandbox(row.userId)) return null
+    const user = await ctx.db.get(row.userId)
+    return user && !user.accountDeletionStatus ? row : null
   },
 })

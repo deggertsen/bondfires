@@ -407,3 +407,27 @@ export function nextStoreSyncAt(now: number, state: StoreLifecycleState, failure
   if (state === 'canceled' || state === 'paused') return now + 6 * 60 * 60 * 1_000
   return now + 7 * 24 * 60 * 60 * 1_000
 }
+
+// Never infer sandbox eligibility from a receipt, client flag, email or API
+// error. Deployment operators designate disposable accounts by immutable ID.
+export function isAppleSandboxAccount(userId: string) {
+  return !!process.env.APPLE_IAP_SANDBOX_USER_IDS?.split(',').some(
+    (id: string) => id.trim() === userId,
+  )
+}
+
+export function usesAppleSandbox(userId: string) {
+  const environment = process.env.APPLE_IAP_ENVIRONMENT?.trim().toLowerCase()
+  return (
+    (environment === 'sandbox' ||
+      (environment === 'production' &&
+        process.env.APPLE_IAP_ALLOW_SANDBOX_NOTIFICATIONS === 'true')) &&
+    isAppleSandboxAccount(userId)
+  )
+}
+
+export function kindlingLedger(userId: string) {
+  return usesAppleSandbox(userId)
+    ? ('appleSandboxKindling' as const)
+    : ('campSlotTransactions' as const)
+}

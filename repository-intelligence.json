@@ -387,6 +387,7 @@
       "environmentKeys": [
         "APPLE_IAP_ENVIRONMENT",
         "APPLE_IAP_ALLOW_SANDBOX_NOTIFICATIONS",
+        "APPLE_IAP_SANDBOX_USER_IDS",
         "APPLE_BUNDLE_ID",
         "APPLE_APP_ID",
         "APPLE_IAP_KEY_ID",

@@ -46,6 +46,7 @@ import {
 } from './lib/campSettingsPolicy'
 import { boundedInteger } from './lib/queryBounds'
 import { cancelSegmentMedia } from './lib/segmentMediaCleanup'
+import { isAppleSandboxAccount } from './lib/storeBillingPolicy'
 import { deleteThreadMemberships } from './lib/threadMembership'
 import { isEitherUserBlocked } from './userSafety'
 
@@ -2168,6 +2169,9 @@ export const claimInactivePublicCamp = mutation({
   },
   handler: async (ctx, args) => {
     const user = await getCurrentUser(ctx)
+    // Test credits cannot buy ownership of another member's camp.
+    if (isAppleSandboxAccount(user._id))
+      return { success: false as const, reason: 'not_claimable' as const }
     const camp = await ctx.db.get(args.campId)
 
     if (!camp || camp.access === 'invite' || camp.status !== 'inactive') {

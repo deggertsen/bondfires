@@ -103,6 +103,31 @@ const campRules = v.object({
   }),
 })
 
+const kindlingLedger = () =>
+  defineTable({
+    userId: v.id('users'),
+    type: v.union(
+      v.literal('monthly_grant'),
+      v.literal('iap_purchase'),
+      v.literal('monthly_consumption'),
+      v.literal('slot_credit'),
+      v.literal('refund'),
+      v.literal('grace_period_entry'),
+      v.literal('reactivation'),
+      v.literal('member_claim'),
+    ),
+    amount: v.number(), // positive = credit, negative = debit
+    campId: v.optional(v.id('camps')),
+    periodStart: v.optional(v.number()),
+    periodEnd: v.optional(v.number()),
+    metadata: v.optional(v.any()),
+    createdAt: v.number(),
+  })
+    .index('by_user', ['userId', 'createdAt'])
+    .index('by_type', ['type', 'createdAt'])
+    .index('by_camp', ['campId', 'createdAt'])
+    .index('by_user_camp', ['userId', 'campId'])
+
 export default defineSchema({
   // Include auth tables from @convex-dev/auth
   ...authTables,
@@ -467,29 +492,28 @@ export default defineSchema({
   // Immutable ledger of all camp kindling movements. The table and slot_credit
   // type names are retained for existing production data.
   // Balance is always computed from this table, never stored.
-  campSlotTransactions: defineTable({
+  campSlotTransactions: kindlingLedger(),
+  appleSandboxKindling: kindlingLedger(),
+
+  // No sandbox identifiers, test credits or subscription statuses in the
+  // production purchase tables, deletion tombstones or reporting indexes.
+  appleSandboxPurchases: defineTable({
     userId: v.id('users'),
-    type: v.union(
-      v.literal('monthly_grant'),
-      v.literal('iap_purchase'),
-      v.literal('monthly_consumption'),
-      v.literal('slot_credit'),
-      v.literal('refund'),
-      v.literal('grace_period_entry'),
-      v.literal('reactivation'),
-      v.literal('member_claim'),
-    ),
-    amount: v.number(), // positive = credit, negative = debit
-    campId: v.optional(v.id('camps')),
-    periodStart: v.optional(v.number()),
-    periodEnd: v.optional(v.number()),
-    metadata: v.optional(v.any()),
+    kind: v.union(v.literal('subscription'), v.literal('consumable')),
+    originalId: v.string(),
+    transactionId: v.string(),
+    storeProductId: v.string(),
+    tier: subscriptionTier,
+    status: storeEntitlementStatus,
+    storeState: storeLifecycleState,
+    currentPeriodEnd: v.optional(v.number()),
+    willRenew: v.boolean(),
+    readStartedAt: v.number(),
+    lastEventAt: v.optional(v.number()),
     createdAt: v.number(),
   })
-    .index('by_user', ['userId', 'createdAt'])
-    .index('by_type', ['type', 'createdAt'])
-    .index('by_camp', ['campId', 'createdAt'])
-    .index('by_user_camp', ['userId', 'campId']),
+    .index('by_user', ['userId', 'kind'])
+    .index('by_original', ['originalId']),
 
   // Tracks IAP consumable purchases from stores (kindling packs).
   consumablePurchases: defineTable({
