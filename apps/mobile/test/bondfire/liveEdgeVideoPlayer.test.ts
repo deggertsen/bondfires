@@ -9,6 +9,7 @@ import {
   type VideoPlayerProps,
 } from '../../app/(main)/bondfire/_components/VideoPlayer'
 import { LIVE_EDGE_BUFFER_HOLD_MS } from '../../app/(main)/bondfire/_lib/liveEdgePlayback'
+import type { PlaybackBarState } from '../../app/(main)/bondfire/_lib/videoPlayerState'
 
 const native = vi.hoisted(() => ({
   listeners: new Map<string, Set<(event: never) => void>>(),
@@ -155,7 +156,6 @@ vi.mock('../../app/(main)/bondfire/_components/VideoPlayerOverlays', () => ({
   RespondCTAOverlay: 'RespondCTAOverlay',
   RespondNudgeCard: 'RespondNudgeCard',
   RightSideControls: 'RightSideControls',
-  VideoProgressBar: 'VideoProgressBar',
 }))
 
 describe('live-edge VideoPlayer integration', () => {
@@ -444,7 +444,7 @@ describe('live-edge VideoPlayer integration', () => {
       playback.player.currentTime = 62
       emit('timeUpdate', { currentTime: 62 })
     })
-    const state = host('VideoProgressBar').props.state$
+    const state = host('CaptionOverlay').props.state$
     expect(state.elapsedMs.peek()).toBe(62000)
     expect(state.duration.peek()).toBe(64000)
     native.serverDuration = 72
@@ -460,27 +460,80 @@ describe('live-edge VideoPlayer integration', () => {
 
   it('seeks on the displayed timeline while staying inside the native duration', async () => {
     native.serverDuration = 120
+    const ref = createRef<VideoPlayerHandle>()
+    const onScrubbingChange = vi.fn()
     await act(async () =>
       renderer.update(
         createElement(VideoPlayer, {
           ...props,
+          ref,
+          onScrubbingChange,
           segmentRecordingId: 'recording' as Id<'segmentRecordings'>,
         }),
       ),
     )
-    const bar = host('VideoProgressBar').props
-    bar.progressBarViewRef.current = {
-      measure: (callback: (...values: number[]) => void) => callback(0, 0, 400, 20, 0),
-    }
-    await act(async () => bar.onLayout({ nativeEvent: { layout: { width: 400 } } }))
-    await act(async () => bar.panHandlers.onPanResponderGrant({ nativeEvent: { pageX: 100 } }))
+    const state = host('CaptionOverlay').props.state$
+    const onProgress = vi.mocked(props.onProgress)
+    onProgress.mockClear()
+    let snapshot = null as ReturnType<VideoPlayerHandle['beginScrub']>
+    await act(async () => {
+      snapshot = ref.current?.beginScrub(0.25) ?? null
+    })
+    expect(onScrubbingChange).toHaveBeenLastCalledWith(true)
     expect(playback.player.currentTime).toBe(30)
-    expect(bar.state$.elapsedMs.peek()).toBe(30000)
-    expect(bar.state$.progress.peek()).toBe(0.25)
-    await act(async () => bar.panHandlers.onPanResponderRelease({}, { moveX: 400 }))
+    expect(snapshot).toEqual({ progress: 0.25, elapsedMs: 30000, durationMs: 120000 })
+    await act(async () => {
+      snapshot = ref.current?.endScrub(1) ?? null
+    })
+    expect(onScrubbingChange).toHaveBeenLastCalledWith(false)
     expect(playback.player.currentTime).toBe(60)
-    expect(bar.state$.elapsedMs.peek()).toBe(60000)
-    expect(bar.state$.progress.peek()).toBe(0.5)
+    expect(state.elapsedMs.peek()).toBe(60000)
+    expect(state.progress.peek()).toBe(0.5)
+    expect(snapshot).toEqual({ progress: 0.5, elapsedMs: 60000, durationMs: 120000 })
+    // Scrubbing is not watching: watch milestones only follow real playback.
+    expect(onProgress).not.toHaveBeenCalled()
+  })
+
+  it('throttles drag seeks and publishes the clock to the screen-level bar', async () => {
+    const { observable } = await import('@legendapp/state')
+    const playbackBar$ = observable<PlaybackBarState>({
+      visible: false,
+      canSeek: false,
+      scrubbing: false,
+      progress: 0,
+      elapsedMs: 0,
+      durationMs: 0,
+      heatmap: null,
+    })
+    const ref = createRef<VideoPlayerHandle>()
+    await act(async () =>
+      renderer.update(createElement(VideoPlayer, { ...props, isLive: false, ref, playbackBar$ })),
+    )
+    expect(playbackBar$.visible.peek()).toBe(true)
+    expect(playbackBar$.canSeek.peek()).toBe(true)
+    await act(async () => {
+      ref.current?.beginScrub(0.1)
+    })
+    expect(playback.player.currentTime).toBe(6)
+    expect(playbackBar$.elapsedMs.peek()).toBe(6000)
+    // Within the throttle window the bar follows the finger; the seek waits.
+    await act(async () => {
+      ref.current?.scrubTo(0.5)
+    })
+    expect(playbackBar$.elapsedMs.peek()).toBe(30000)
+    expect(playback.player.currentTime).toBe(6)
+    await act(async () => {
+      vi.advanceTimersByTime(100)
+    })
+    expect(playback.player.currentTime).toBe(30)
+    await act(async () => {
+      ref.current?.endScrub(null)
+    })
+    expect(ref.current?.isScrubbing()).toBe(false)
+    await act(async () =>
+      renderer.update(createElement(VideoPlayer, { ...props, isLive: false, ref })),
+    )
+    expect(playbackBar$.visible.peek()).toBe(false)
   })
 
   it('subscribes to live reactions and replays only the seek window when joining mid-recording', async () => {

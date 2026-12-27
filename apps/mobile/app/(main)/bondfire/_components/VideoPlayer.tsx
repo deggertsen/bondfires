@@ -8,6 +8,7 @@ import {
   useSubscription,
 } from '@bondfires/app'
 import { Spinner, Text } from '@bondfires/ui'
+import { type Observable, observe } from '@legendapp/state'
 import { useObservable, useValue } from '@legendapp/state/react'
 import { useMutation, useQuery } from 'convex/react'
 import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake'
@@ -28,14 +29,7 @@ import {
   useRef,
   useState,
 } from 'react'
-import {
-  AppState,
-  type AppStateStatus,
-  type LayoutChangeEvent,
-  PanResponder,
-  Pressable,
-  type ViewInstance,
-} from 'react-native'
+import { AppState, type AppStateStatus, Pressable } from 'react-native'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { YStack } from 'tamagui'
 import { api } from '../../../../../../convex/_generated/api'
@@ -65,10 +59,11 @@ import { type CaptionCue, fetchCaptionCues, findCaptionText } from '../_lib/vide
 import {
   clearActiveReactions,
   type PendingScrubSeek,
-  type ProgressBarMetrics,
+  type PlaybackBarState,
   pictureInPictureStopAction,
   resetReactionState,
   resolvePlayPauseAction,
+  type ScrubSnapshot,
   shouldLoadVideoSource,
   shouldOwnPlaybackSession,
   shouldShowRespondNudge,
@@ -94,7 +89,6 @@ import {
   RespondCTAOverlay,
   RespondNudgeCard,
   RightSideControls,
-  VideoProgressBar,
 } from './VideoPlayerOverlays'
 
 const PROGRESS_STATE_UPDATE_INTERVAL_MS = 250
@@ -122,6 +116,15 @@ function getFirstReactionAfter<T extends { timestampMs: number }>(
 export interface VideoPlayerHandle {
   choosePlaybackSpeed: (rate: number) => void
   releaseSourceForRecorder: () => Promise<void>
+  /** The player has a duration, so a scrub can seek. */
+  canScrub: () => boolean
+  isScrubbing: () => boolean
+  /** Fractions are 0–1 along the displayed timeline. Null when nothing was seeked. */
+  beginScrub: (fraction: number) => ScrubSnapshot | null
+  scrubTo: (fraction: number) => ScrubSnapshot | null
+  /** Pass null to end without a final seek (the drag left this page). */
+  endScrub: (fraction: number | null) => ScrubSnapshot | null
+  seekToPlaybackMs: (positionMs: number) => void
 }
 
 export interface VideoPlayerProps {
@@ -152,6 +155,8 @@ export interface VideoPlayerProps {
   onRespond?: () => void
   /** Who plays after this video, for the near-end Respond card. */
   nextCreatorName?: string
+  /** The screen-level scrub bar; passed only to the active page, which publishes into it. */
+  playbackBar$?: Observable<PlaybackBarState>
 }
 
 export function VideoPlayer({
@@ -180,6 +185,7 @@ export function VideoPlayer({
   onEffectiveRateChange,
   onRespond,
   nextCreatorName,
+  playbackBar$,
 }: VideoPlayerProps) {
   const videoId = bondfireId || bondfireVideoId || ''
   const autoplayVideos = useValue(appStore$.preferences.autoplayVideos)
@@ -344,13 +350,11 @@ export function VideoPlayer({
     }
   }, [resetLocalReactionState, videoReactionKey])
 
-  const progressBarViewRef = useRef<ViewInstance>(null)
-  const progressBarRef = useRef<ProgressBarMetrics>({ width: 0, pageX: null })
   const isScrubbingRef = useRef(false)
   const onScrubbingChangeRef = useRef(onScrubbingChange)
   onScrubbingChangeRef.current = onScrubbingChange
   const pendingScrubSeekRef = useRef<PendingScrubSeek>({
-    locationX: null,
+    fraction: null,
     timeout: null,
     lastSeekAt: 0,
   })
@@ -590,61 +594,6 @@ export function VideoPlayer({
   useLayoutEffect(() => {
     return pictureInPicturePlayback.cancel
   }, [pictureInPicturePlayback])
-
-  useImperativeHandle(
-    ref,
-    () => ({
-      choosePlaybackSpeed: (rate) => {
-        watchRate.choose(rate)
-        liveEdgePlayback.cancel(true)
-        liveEdgePlayback.applyRate()
-      },
-      releaseSourceForRecorder: async () => {
-        liveEdgePlayback.cancel()
-        stallRecoveryGenerationRef.current += 1
-        if (errorRetryRef.current.timer) {
-          clearTimeout(errorRetryRef.current.timer)
-          errorRetryRef.current.timer = null
-        }
-        pictureInPicturePlayback.cancel()
-        userPausedRef.current = true
-        const replacePromise = withCurrentPlayer((currentPlayer) => {
-          currentPlayer.pause()
-          return currentPlayer.replaceAsync(null)
-        })
-        if (!replacePromise) return
-        state$.isPlaying.set(false)
-
-        try {
-          // Unlike a state update followed immediately by navigation, this
-          // promise resolves only after Android has cleared ExoPlayer's media
-          // items on the main queue. That gives the recorder the decoder and
-          // media resources before its camera session mounts.
-          await replacePromise
-        } catch (error: unknown) {
-          // A rejected replace is expected if this instance was released while
-          // the native operation was in flight. Only report failures for the
-          // player that is still current.
-          if (withCurrentPlayer(() => true)) {
-            telemetry.warn(
-              'video:recorder_source_release_failed',
-              error instanceof Error ? error.message : String(error),
-              { videoId, isLive },
-            )
-          }
-        }
-      },
-    }),
-    [
-      isLive,
-      liveEdgePlayback,
-      pictureInPicturePlayback,
-      state$,
-      videoId,
-      withCurrentPlayer,
-      watchRate,
-    ],
-  )
 
   const canResumePlaybackAfterRecovery = useCallback(() => {
     const gate = playbackGateRef.current
@@ -1445,44 +1394,34 @@ export function VideoPlayer({
     [state$],
   )
 
-  const handleProgressBarLayout = useCallback((event: LayoutChangeEvent) => {
-    const { width } = event.nativeEvent.layout
-    progressBarRef.current.width = width
-    progressBarViewRef.current?.measure((_x, _y, measuredWidth, _height, pageX) => {
-      progressBarRef.current = { width: measuredWidth || width, pageX }
-    })
-  }, [])
-
-  const seekToProgressLocation = useCallback(
-    (locationX: number, shouldSeek = true) => {
+  // Scrub seeks update the bar's clock but never call onProgress: watch
+  // milestones must come from real playback, not a drag past 90%.
+  const seekToProgressFraction = useCallback(
+    (fraction: number, shouldSeek = true) => {
       const videoDuration = withCurrentPlayer((currentPlayer) => currentPlayer.duration)
       if (videoDuration === undefined || !Number.isFinite(videoDuration) || videoDuration <= 0)
         return
 
       pictureInPicturePlayback.cancel()
-      const { width } = progressBarRef.current
-
-      if (width > 0) {
-        const seekProgress = Math.max(0, Math.min(1, locationX / width))
-        // Receipts can extend the displayed total ahead of native metadata.
-        // Map the touch to that same clock, then cap to the native seek range.
-        const displayedDuration = Math.max(videoDuration, state$.duration.peek() / 1000)
-        const seekTime = Math.min(videoDuration, seekProgress * displayedDuration)
-        if (shouldSeek) {
-          const didSeek = withCurrentPlayer((currentPlayer) => {
-            currentPlayer.currentTime = seekTime
-            return true
-          })
-          if (!didSeek) return
-          syncLocalReactionPlaybackAfterSeek(seekTime * 1000)
-          syncCaptionText(seekTime * 1000)
-        }
-        state$.duration.set(displayedDuration * 1000)
-        state$.elapsedMs.set(seekTime * 1000)
-        state$.progress.set(seekTime / displayedDuration)
-        state$.hasEnded.set(false)
-        state$.userInitiatedPlay.set(true)
+      const seekProgress = Math.max(0, Math.min(1, fraction))
+      // Receipts can extend the displayed total ahead of native metadata.
+      // Map the touch to that same clock, then cap to the native seek range.
+      const displayedDuration = Math.max(videoDuration, state$.duration.peek() / 1000)
+      const seekTime = Math.min(videoDuration, seekProgress * displayedDuration)
+      if (shouldSeek) {
+        const didSeek = withCurrentPlayer((currentPlayer) => {
+          currentPlayer.currentTime = seekTime
+          return true
+        })
+        if (!didSeek) return
+        syncLocalReactionPlaybackAfterSeek(seekTime * 1000)
+        syncCaptionText(seekTime * 1000)
       }
+      state$.duration.set(displayedDuration * 1000)
+      state$.elapsedMs.set(seekTime * 1000)
+      state$.progress.set(seekTime / displayedDuration)
+      state$.hasEnded.set(false)
+      state$.userInitiatedPlay.set(true)
     },
     [
       pictureInPicturePlayback,
@@ -1526,10 +1465,19 @@ export function VideoPlayer({
 
   const canSeekProgress = Number.isFinite(player?.duration) && (player?.duration ?? 0) > 0
   const canSeekProgressRef = useRef(canSeekProgress)
-  const seekToProgressLocationRef = useRef(seekToProgressLocation)
+  const seekToProgressFractionRef = useRef(seekToProgressFraction)
 
   canSeekProgressRef.current = canSeekProgress
-  seekToProgressLocationRef.current = seekToProgressLocation
+  seekToProgressFractionRef.current = seekToProgressFraction
+
+  const getScrubSnapshot = useCallback(
+    (): ScrubSnapshot => ({
+      progress: state$.progress.peek(),
+      elapsedMs: state$.elapsedMs.peek(),
+      durationMs: state$.duration.peek(),
+    }),
+    [state$],
+  )
 
   const clearPendingScrubSeek = useCallback(() => {
     const pending = pendingScrubSeekRef.current
@@ -1537,41 +1485,21 @@ export function VideoPlayer({
       clearTimeout(pending.timeout)
       pending.timeout = null
     }
-    pending.locationX = null
+    pending.fraction = null
   }, [])
 
-  const applyScrubSeekLocation = useCallback((locationX: number) => {
+  const applyScrubSeek = useCallback((fraction: number) => {
     pendingScrubSeekRef.current.lastSeekAt = Date.now()
-    pendingScrubSeekRef.current.locationX = null
-    seekToProgressLocationRef.current(locationX, true)
+    pendingScrubSeekRef.current.fraction = null
+    seekToProgressFractionRef.current(fraction, true)
   }, [])
 
-  const getProgressLocationFromPageX = useCallback((pageX: number) => {
-    const barPageX = progressBarRef.current.pageX
-    if (barPageX === null) return null
-
-    return pageX - barPageX
-  }, [])
-
-  const seekToProgressPageX = useCallback(
-    (pageX: number, shouldSeek = true) => {
-      const locationX = getProgressLocationFromPageX(pageX)
-      if (locationX === null) return
-
-      seekToProgressLocationRef.current(locationX, shouldSeek)
-    },
-    [getProgressLocationFromPageX],
-  )
-
-  const scheduleScrubSeekPageX = useCallback(
-    (pageX: number) => {
-      const locationX = getProgressLocationFromPageX(pageX)
-      if (locationX === null) return
-
-      seekToProgressLocationRef.current(locationX, false)
+  const scheduleScrubSeek = useCallback(
+    (fraction: number) => {
+      seekToProgressFractionRef.current(fraction, false)
 
       const pending = pendingScrubSeekRef.current
-      pending.locationX = locationX
+      pending.fraction = fraction
 
       const elapsed = Date.now() - pending.lastSeekAt
       const delay = SCRUB_SEEK_THROTTLE_MS - elapsed
@@ -1581,47 +1509,64 @@ export function VideoPlayer({
           clearTimeout(pending.timeout)
           pending.timeout = null
         }
-        applyScrubSeekLocation(locationX)
+        applyScrubSeek(fraction)
         return
       }
 
       if (!pending.timeout) {
         pending.timeout = setTimeout(() => {
           pending.timeout = null
-          const pendingLocationX = pending.locationX
-          if (pendingLocationX !== null) {
-            applyScrubSeekLocation(pendingLocationX)
+          const pendingFraction = pending.fraction
+          if (pendingFraction !== null) {
+            applyScrubSeek(pendingFraction)
           }
         }, delay)
       }
     },
-    [applyScrubSeekLocation, getProgressLocationFromPageX],
+    [applyScrubSeek],
   )
 
-  const finishScrubSeekPageX = useCallback(
-    (pageX: number) => {
-      const locationX = getProgressLocationFromPageX(pageX)
+  const beginScrub = useCallback(
+    (fraction: number) => {
+      if (!canSeekProgressRef.current) return null
+      liveEdgePlaybackRef.current.cancel(true)
+      isScrubbingRef.current = true
+      onScrubbingChangeRef.current?.(true)
+      clearPendingScrubSeek()
+      applyScrubSeek(fraction)
+      return getScrubSnapshot()
+    },
+    [applyScrubSeek, clearPendingScrubSeek, getScrubSnapshot],
+  )
+
+  const scrubTo = useCallback(
+    (fraction: number) => {
+      if (!isScrubbingRef.current) return null
+      scheduleScrubSeek(fraction)
+      return getScrubSnapshot()
+    },
+    [getScrubSnapshot, scheduleScrubSeek],
+  )
+
+  const endScrub = useCallback(
+    (fraction: number | null) => {
+      if (!isScrubbingRef.current) return null
       clearPendingScrubSeek()
       isScrubbingRef.current = false
       onScrubbingChangeRef.current?.(false)
 
-      if (locationX !== null) {
-        applyScrubSeekLocation(locationX)
+      if (fraction !== null) {
+        applyScrubSeek(fraction)
       }
+      return getScrubSnapshot()
     },
-    [applyScrubSeekLocation, clearPendingScrubSeek, getProgressLocationFromPageX],
+    [applyScrubSeek, clearPendingScrubSeek, getScrubSnapshot],
   )
 
-  const measureProgressBar = useCallback((onMeasured?: () => void) => {
-    progressBarViewRef.current?.measure((_x, _y, width, _height, pageX) => {
-      progressBarRef.current = { width: width || progressBarRef.current.width, pageX }
-      onMeasured?.()
-    })
-  }, [])
-
-  useLayoutEffect(() => {
-    measureProgressBar()
-  }, [measureProgressBar])
+  // The bar lives on the screen, so a drag can outlive this page's turn.
+  useEffect(() => {
+    if (!isActive) endScrub(null)
+  }, [endScrub, isActive])
 
   useEffect(() => {
     return () => {
@@ -1630,39 +1575,96 @@ export function VideoPlayer({
     }
   }, [clearPendingScrubSeek])
 
-  const progressBarPanResponder = useRef(
-    PanResponder.create({
-      onStartShouldSetPanResponder: () => canSeekProgressRef.current,
-      onMoveShouldSetPanResponder: () => canSeekProgressRef.current,
-      onPanResponderTerminationRequest: () => false,
+  // Publish this page's clock and heatmap to the screen-level scrub bar while
+  // it is the active page. Mirrors state$, so playback, scrubs, heatmap seeks
+  // and completion all reach the bar without touching onProgress.
+  useEffect(() => {
+    if (!playbackBar$) return
+    playbackBar$.assign({
+      visible: !shouldSuppressPlayback,
+      canSeek: canSeekProgress,
+      heatmap: reactionHeatmap,
+    })
+  }, [canSeekProgress, playbackBar$, reactionHeatmap, shouldSuppressPlayback])
 
-      onPanResponderGrant: (evt) => {
-        liveEdgePlaybackRef.current.cancel(true)
-        isScrubbingRef.current = true
-        onScrubbingChangeRef.current?.(true)
-        clearPendingScrubSeek()
+  useEffect(() => {
+    if (!playbackBar$) return
+    const dispose = observe(() => {
+      const progress = state$.progress.get()
+      const elapsedMs = state$.elapsedMs.get()
+      const durationMs = state$.duration.get()
+      playbackBar$.assign({ progress, elapsedMs, durationMs })
+    })
+    return () => {
+      dispose()
+      playbackBar$.assign({ visible: false, canSeek: false, scrubbing: false, heatmap: null })
+    }
+  }, [playbackBar$, state$])
 
-        const touchPageX = evt.nativeEvent.pageX
-        measureProgressBar(() => {
-          seekToProgressPageX(touchPageX, true)
+  useImperativeHandle(
+    ref,
+    () => ({
+      choosePlaybackSpeed: (rate) => {
+        watchRate.choose(rate)
+        liveEdgePlayback.cancel(true)
+        liveEdgePlayback.applyRate()
+      },
+      releaseSourceForRecorder: async () => {
+        liveEdgePlayback.cancel()
+        stallRecoveryGenerationRef.current += 1
+        if (errorRetryRef.current.timer) {
+          clearTimeout(errorRetryRef.current.timer)
+          errorRetryRef.current.timer = null
+        }
+        pictureInPicturePlayback.cancel()
+        userPausedRef.current = true
+        const replacePromise = withCurrentPlayer((currentPlayer) => {
+          currentPlayer.pause()
+          return currentPlayer.replaceAsync(null)
         })
-      },
+        if (!replacePromise) return
+        state$.isPlaying.set(false)
 
-      onPanResponderMove: (_evt, gestureState) => {
-        scheduleScrubSeekPageX(gestureState.moveX)
+        try {
+          // Unlike a state update followed immediately by navigation, this
+          // promise resolves only after Android has cleared ExoPlayer's media
+          // items on the main queue. That gives the recorder the decoder and
+          // media resources before its camera session mounts.
+          await replacePromise
+        } catch (error: unknown) {
+          // A rejected replace is expected if this instance was released while
+          // the native operation was in flight. Only report failures for the
+          // player that is still current.
+          if (withCurrentPlayer(() => true)) {
+            telemetry.warn(
+              'video:recorder_source_release_failed',
+              error instanceof Error ? error.message : String(error),
+              { videoId, isLive },
+            )
+          }
+        }
       },
-
-      onPanResponderRelease: (evt, gestureState) => {
-        const releasePageX = gestureState.moveX > 0 ? gestureState.moveX : evt.nativeEvent.pageX
-        finishScrubSeekPageX(releasePageX)
-      },
-
-      onPanResponderTerminate: (evt, gestureState) => {
-        const releasePageX = gestureState.moveX > 0 ? gestureState.moveX : evt.nativeEvent.pageX
-        finishScrubSeekPageX(releasePageX)
-      },
+      canScrub: () => canSeekProgressRef.current,
+      isScrubbing: () => isScrubbingRef.current,
+      beginScrub,
+      scrubTo,
+      endScrub,
+      seekToPlaybackMs,
     }),
-  ).current
+    [
+      beginScrub,
+      endScrub,
+      isLive,
+      liveEdgePlayback,
+      pictureInPicturePlayback,
+      scrubTo,
+      seekToPlaybackMs,
+      state$,
+      videoId,
+      withCurrentPlayer,
+      watchRate,
+    ],
+  )
 
   if (shouldSuppressPlayback) {
     return (
@@ -1797,15 +1799,6 @@ export function VideoPlayer({
         bottomOffset={
           (isLive ? 48 : 0) + heatmapOffset + (showRespondNudge ? RESPOND_NUDGE_HEIGHT + 8 : 0)
         }
-      />
-
-      <VideoProgressBar
-        state$={state$}
-        progressBarViewRef={progressBarViewRef}
-        onLayout={handleProgressBarLayout}
-        panHandlers={progressBarPanResponder.panHandlers}
-        heatmap={reactionHeatmap}
-        onSeekMs={seekToPlaybackMs}
       />
 
       <PausedReportButton

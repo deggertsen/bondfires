@@ -1,16 +1,33 @@
 import type { Observable } from '@legendapp/state'
 import type { AppStateStatus } from 'react-native'
 import type { ActiveReaction } from '../../../../components/ViewerPresenceStack'
-
-export type ProgressBarMetrics = {
-  width: number
-  pageX: number | null
-}
+import type { ReactionHeatmap } from './reactionHeatmap'
 
 export type PendingScrubSeek = {
-  locationX: number | null
+  /** Latest throttled drag position, as a 0–1 fraction of the displayed timeline. */
+  fraction: number | null
   timeout: ReturnType<typeof setTimeout> | null
   lastSeekAt: number
+}
+
+/** The active player's clock after a scrub step, for the screen-level bar. */
+export type ScrubSnapshot = {
+  progress: number
+  elapsedMs: number
+  durationMs: number
+}
+
+/**
+ * The screen-level scrub bar's state. The active page publishes into it; the
+ * bar lives outside the pager so a horizontal drag can never page instead.
+ */
+export type PlaybackBarState = ScrubSnapshot & {
+  /** False while no page owns the bar, or the active page is processing. */
+  visible: boolean
+  /** The active player has a duration, so drags can seek. */
+  canSeek: boolean
+  scrubbing: boolean
+  heatmap: ReactionHeatmap | null
 }
 
 export type VideoPlayerState = {
