@@ -67,6 +67,7 @@ yarn validate         # Typecheck, tests, generated code, invariants, and Biome
 ## Patterns
 
 - Convex for all backend logic (mutations, queries, actions)
+- Password hashing goes through hash-wasm's WebAssembly scrypt via the @convex-dev/auth crypto option — lucia's pure-JS Scrypt exceeds the 1s mutation limit in Convex's Wasm UDF runtime (be08a55). Byte-compatible with existing lucia hashes; also verifies LegacyScrypt 2-part and s2-prefixed formats. Do not reintroduce Node crypto or lucia's default Scrypt inside Convex functions.
 - Local fragmented MP4 recording and private R2/HLS playback for all videos; Mux is fully retired (PR #268, Oct 2026) — no Mux URLs, credentials, or client fetches remain. See docs/mux-retirement.md
 - Main backend: production build profile; isolated video testing: internal profile. See docs/alpha-video-rollout.md.
 - Tamagui for UI components (shared via packages/ui/)
