@@ -501,18 +501,24 @@ export function ThreadBrowser({
   const totalVideos = videoItems.length
 
   // One invitation label beside Reply, from the thread order: the last video
-  // in the list names the turn. They spoke last → "Your turn" (highlighted,
-  // the ask is on the viewer); you spoke last → "David's turn" (the waiting
-  // is on them). No data or no other participant → no label, bar stays plain.
-  const turnLabel = useMemo(() => {
-    const lastVideo = videoItems.at(-1)
-    if (!lastVideo || !currentUserId || !participants?.length) return undefined
-    if (lastVideo.videoOwnerId !== currentUserId) return 'Your turn'
-    const other = participants.find((participant) => participant.user._id !== currentUserId)
-    const otherName = other?.user.displayName || other?.user.name
-    return otherName ? `${firstName(otherName)}'s turn` : undefined
-  }, [videoItems, participants, currentUserId])
-  const myTurn = turnLabel === 'Your turn'
+  // names the turn. They spoke last → "Your turn" (highlighted, the ask is
+  // on the viewer); the viewer spoke last → named turn only in a one-to-one
+  // thread, where "who" is unambiguous. No data → no label, bar stays plain.
+  const lastVideo = videoItems.at(-1)
+  const isMyVideoLast = lastVideo !== undefined && lastVideo.videoOwnerId === currentUserId
+  const myTurn = lastVideo !== undefined && currentUserId !== undefined && !isMyVideoLast
+  const other =
+    isMyVideoLast && lastVideo !== undefined && currentUserId !== undefined
+      ? participants?.find((p) => p.user._id !== currentUserId)
+      : undefined
+  const otherName = other?.user.displayName?.trim() || other?.user.name?.trim()
+  const turnLabel = isMyVideoLast
+    ? otherName
+      ? `${firstName(otherName)}'s turn`
+      : undefined
+    : myTurn
+      ? 'Your turn'
+      : undefined
   const unwatchedCount = videoItems.filter((item) => !item.watchedByViewer).length
   // What the collapsed bar flags: unwatched videos other than the one playing.
   const otherUnwatchedCount = videoItems.filter(
@@ -732,7 +738,7 @@ export function ThreadBrowser({
               {/* Share sits left of Reply now, matching the conversation
                   mockup; the turn label takes the remaining space to its
                   left so the primary action stays anchored on the right. */}
-              {turnLabel ? (
+              {canRespond && turnLabel ? (
                 <Text
                   flexShrink={1}
                   fontSize={12}
@@ -744,7 +750,7 @@ export function ThreadBrowser({
                 </Text>
               ) : null}
               {canShare ? (
-                <Button variant="outline" size="lg" onPress={onShare}>
+                <Button variant="outline" size="lg" onPress={onShare} accessibilityLabel="Share">
                   <Share2 size={18} color={'color'} />
                 </Button>
               ) : null}
