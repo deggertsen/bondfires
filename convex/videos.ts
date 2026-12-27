@@ -1,4 +1,5 @@
 import { v } from 'convex/values'
+import { MEDIA_AUDIENCE, signCapability } from '../packages/media/src/protocol'
 import { internal } from './_generated/api'
 import type { Doc, Id } from './_generated/dataModel'
 import type { ActionCtx, MutationCtx, QueryCtx } from './_generated/server'
@@ -32,7 +33,6 @@ import {
 } from './entitlements'
 import { throwUserError } from './errors'
 import { deleteBondfireInviteArtifacts } from './inviteArtifacts'
-import { MEDIA_AUDIENCE, signCapability } from '../packages/media/src/protocol'
 import { cancelSegmentMedia } from './lib/segmentMediaCleanup'
 import { deleteThreadMemberships, recordThreadParticipant } from './lib/threadMembership'
 import { canResumeUnrecordedDraft, isPlayableVideoRecord } from './lib/videoLifecycle'
@@ -991,10 +991,7 @@ export const getVideoUrlsBatch = action({
     return Promise.all(items.map((item) => resolvePlaybackUrls(ctx, item)))
   },
 })
-async function resolveThumbnailUrl(
-  ctx: ActionCtx,
-  args: VideoUrlRequest,
-): Promise<ResolvedUrls> {
+async function resolveThumbnailUrl(ctx: ActionCtx, args: VideoUrlRequest): Promise<ResolvedUrls> {
   const imported = await importedUrls(ctx, args)
   if (imported) return imported
   // Native recordings store their own frame. A response without one stays
