@@ -131,10 +131,7 @@ function reportJob(
  * concern: run after the finish acknowledgement, bounded on both ends, and
  * failures leave the future row on its fallback artwork until a backfill.
  */
-async function uploadThumbnailAfterFinish(
-  job: Job,
-  grant: { token: string; baseUrl: string },
-) {
+async function uploadThumbnailAfterFinish(job: Job, grant: { token: string; baseUrl: string }) {
   const thumbnailPath = `${segmentDirectory(job.args.localId)}thumbnail.jpg`
   try {
     if (expectedThumbnails.has(job.args.localId)) {

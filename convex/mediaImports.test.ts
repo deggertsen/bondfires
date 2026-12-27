@@ -197,15 +197,16 @@ describe('historical media imports', () => {
         updatedAt: 3,
       }),
     )
-    const responseId = await t.run(async (ctx) =>
-      await ctx.db.insert('bondfireVideos', {
-        bondfireId: recordId,
-        userId: owner,
-        sequenceNumber: 1,
-        videoStatus: 'ready',
-        createdAt: 3,
-        segmentRecordingId: recordingId,
-      }),
+    const responseId = await t.run(
+      async (ctx) =>
+        await ctx.db.insert('bondfireVideos', {
+          bondfireId: recordId,
+          userId: owner,
+          sequenceNumber: 1,
+          videoStatus: 'ready',
+          createdAt: 3,
+          segmentRecordingId: recordingId,
+        }),
     )
     // Mirror begin(): link the recording back to its response.
     await t.run((ctx) => ctx.db.patch(recordingId, { responseId }))

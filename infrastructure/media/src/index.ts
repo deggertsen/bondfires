@@ -183,7 +183,8 @@ export default {
         (filename === 'init.mp4' || filename === 'segment-000000.m4s')
       )
         return await adminGetObject(env, key, request, MAX_SEGMENT_BYTES)
-      const token =        url.searchParams.get('token') ??
+      const token =
+        url.searchParams.get('token') ??
         request.headers.get('authorization')?.replace(/^Bearer /, '') ??
         ''
       const claims = await verifyCapability(token, env.MEDIA_TOKEN_SECRET)

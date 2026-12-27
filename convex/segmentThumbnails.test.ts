@@ -84,7 +84,15 @@ async function setup() {
     // Mirror begin(): the link points both ways before any linked access.
     await ctx.db.patch(sparkRecordingId, { bondfireId: sparkId })
     await ctx.db.patch(responseRecordingId, { responseId: responseVideoId })
-    return { owner, viewer, outsider, sparkRecordingId, sparkId, responseRecordingId, responseVideoId }
+    return {
+      owner,
+      viewer,
+      outsider,
+      sparkRecordingId,
+      sparkId,
+      responseRecordingId,
+      responseVideoId,
+    }
   })
   return { t, ...data }
 }
@@ -222,12 +230,10 @@ describe('stored segment thumbnails', () => {
     expect(sparkThumbnails.thumbnailUrl).toContain(`/v1/${sparkRecordingId}/thumbnail.jpg?token=`)
     // The latest response has no frame: empty, not the spark's frame, for any viewer.
     for (const subject of [owner, viewer]) {
-      const empty = await t
-        .withIdentity({ subject })
-        .action(api.videos.getThumbnailUrl, {
-          bondfireId: sparkId,
-          bondfireVideoId: responseVideoId,
-        })
+      const empty = await t.withIdentity({ subject }).action(api.videos.getThumbnailUrl, {
+        bondfireId: sparkId,
+        bondfireVideoId: responseVideoId,
+      })
       expect(empty.thumbnailUrl).toBe('')
       expect(empty.expiresIn).toBe(0)
     }
@@ -243,11 +249,15 @@ describe('stored segment thumbnails', () => {
         bondfireId: sparkId,
         bondfireVideoId: responseVideoId,
       })
-    expect(responseThumbnails.thumbnailUrl).toContain(`/v1/${responseRecordingId}/thumbnail.jpg?token=`)
+    expect(responseThumbnails.thumbnailUrl).toContain(
+      `/v1/${responseRecordingId}/thumbnail.jpg?token=`,
+    )
     // Batches stay isolated: an unknown request does not poison the batch.
-    const results = await t.withIdentity({ subject: owner }).action(api.videos.getThumbnailUrlsBatch, {
-      items: [{}, { bondfireId: sparkId }],
-    })
+    const results = await t
+      .withIdentity({ subject: owner })
+      .action(api.videos.getThumbnailUrlsBatch, {
+        items: [{}, { bondfireId: sparkId }],
+      })
     expect(results.map((item) => Boolean(item.thumbnailUrl))).toEqual([false, true])
   })
 
