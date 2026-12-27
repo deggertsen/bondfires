@@ -19,7 +19,6 @@ import { ConvexHttpClient } from 'convex/browser'
 
 const stateDir = resolve(process.argv[2] ?? 'apps/mobile/build/thumbnail-backfill')
 const limit = Number(process.argv[3] ?? 500)
-const concurrency = Number(process.argv[4] ?? 4)
 
 const secrets = JSON.parse(readFileSync(resolve(stateDir, 'secrets.json'), 'utf8'))
 const deployKey = readFileSync('.env.local', 'utf8')
@@ -34,16 +33,21 @@ const headers = { Authorization: `Bearer ${secrets.MEDIA_WORKER_SECRET}` }
 
 const hash = (bytes) => createHash('sha256').update(bytes).digest('hex')
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+/** Worker calls authenticate by default. Retries network hiccups and 5xx only. */
 async function request(url, options = {}, retryCount = 0) {
-  try {
-    const response = await fetch(url, { ...options, signal: AbortSignal.timeout(120000) })
-    if (!response.ok) throw Error(`HTTP ${response.status} ${new URL(url).pathname}`)
-    return response
-  } catch (error) {
-    if (retryCount >= 4) throw error
+  const { headers: extraHeaders, ...rest } = options
+  const response = await fetch(url, {
+    ...rest,
+    headers: { ...headers, ...extraHeaders },
+    signal: AbortSignal.timeout(120000),
+  })
+  if (response.ok || response.status === 409) return response
+  const transient = response.status === 429 || response.status >= 500
+  if (transient && retryCount < 4) {
     await sleep(1000 * 2 ** retryCount)
     return request(url, options, retryCount + 1)
   }
+  throw Error(`HTTP ${response.status} ${new URL(url).pathname}`)
 }
 async function command(name, args) {
   return new Promise((resolveCommand, reject) => {
@@ -104,6 +108,19 @@ async function extractFrame(recordingId, folder) {
   return null
 }
 
+/** Returns the {checksum,size} actually stored in R2 for a lost-receipt frame. */
+async function storedThumbnail(recordingId) {
+  try {
+    const response = await request(`${worker}/v1/${recordingId}/thumbnail.jpg`, { method: 'HEAD' })
+    const checksum = (response.headers?.get('x-content-sha256') ?? '').toLowerCase()
+    const size = Number(response.headers?.get('content-length') ?? 0)
+    if (!/^[a-f0-9]{64}$/.test(checksum) || size < 1) return null
+    return { checksum, size }
+  } catch {
+    return null
+  }
+}
+
 async function backfill(recordingId) {
   const folder = resolve(stateDir, recordingId)
   mkdirSync(folder, { recursive: true })
@@ -114,21 +131,31 @@ async function backfill(recordingId) {
     writeFileSync(markerPath, JSON.stringify({ status: 'no-frame', at: Date.now() }))
     return { id: recordingId, status: 'no-frame' }
   }
-  const checksum = hash(frame)
-  const response = await request(`${worker}/v1/${recordingId}/thumbnail.jpg`, {
+  let checksum
+  let size
+  const stored = await request(`${worker}/v1/${recordingId}/thumbnail.jpg`, {
     method: 'PUT',
-    headers: { ...headers, 'Content-Type': 'image/jpeg', 'Content-Length': String(frame.length) },
+    headers: { 'Content-Type': 'image/jpeg', 'Content-Length': String(frame.length) },
     body: frame,
   }).catch((error) => ({ error }))
-  if (response.error && !String(response.error).includes('409')) throw response.error
-  const storedHeader = (response.headers?.get('x-content-sha256') ?? '').toLowerCase()
-  if (storedHeader && storedHeader !== checksum) throw Error(`Checksum mismatch for ${recordingId}`)
-  await client.mutation('segmentMedia:markThumbnail', {
-    recordingId,
-    checksum,
-    size: frame.length,
-  })
-  writeFileSync(markerPath, JSON.stringify({ checksum, size: frame.length, at: Date.now() }))
+  if (stored.error) {
+    if (!String(stored.error).includes('409')) throw stored.error
+    // R2 already holds a frame this device never heard back from (lost receipt).
+    // Reconcile with the stored bytes; our rejected frame never gets marked.
+    const existing = await storedThumbnail(recordingId)
+    if (!existing) return { id: recordingId, status: 'conflict-unresolvable' }
+    checksum = existing.checksum
+    size = existing.size
+  } else {
+    checksum = hash(frame)
+    size = frame.length
+    const storedChecksumHeader = (stored.headers?.get('x-content-sha256') ?? '').toLowerCase()
+    if (storedChecksumHeader && storedChecksumHeader !== checksum) {
+      throw Error(`Checksum mismatch for ${recordingId}`)
+    }
+  }
+  await client.mutation('segmentMedia:markThumbnail', { recordingId, checksum, size })
+  writeFileSync(markerPath, JSON.stringify({ checksum, at: Date.now() }))
   return { id: recordingId, status: 'ok' }
 }
 
@@ -136,24 +163,27 @@ mkdirSync(stateDir, { recursive: true })
 let cursor = null
 let processed = 0
 const results = []
+let failures = 0
+// Walk every page: candidate pages can be empty once recordings got marked
+// out of band, so emptiness never means completion. Only a null cursor does.
 while (processed < limit) {
   const page = await client.query('segmentMedia:backfillPage', { cursor })
-  if (!page?.recordingIds?.length) break
-  for (let index = 0; index < page.recordingIds.length && processed < limit; index += concurrency) {
-    const batch = page.recordingIds.slice(index, index + concurrency)
-    for (const recordingId of batch) {
-      try {
-        results.push(await backfill(recordingId))
-      } catch (error) {
-        console.error(`${recordingId}: ${error.message ?? error}`)
-        results.push({ id: recordingId, status: 'error', error: String(error).slice(0, 200) })
-      }
-      processed += 1
+  if (!page?.recordingIds) break
+  for (const recordingId of page.recordingIds) {
+    if (processed >= limit) break
+    try {
+      results.push(await backfill(recordingId))
+    } catch (error) {
+      failures += 1
+      console.error(`${recordingId}: ${error.message ?? error}`)
+      results.push({ id: recordingId, status: 'error', error: String(error).slice(0, 200) })
     }
+    processed += 1
   }
-  cursor = page.cursor
+  cursor = page.cursor ?? null
   if (!cursor) break
 }
+if (failures > 0) process.exitCode = 1
 
 console.error(JSON.stringify(results, null, 2))
 const counts = results.reduce((acc, item) => {

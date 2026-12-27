@@ -144,18 +144,17 @@ async function uploadThumbnailAfterFinish(job: Job, grant: { token: string; base
     }
     if (!(await FileSystem.getInfoAsync(thumbnailPath)).exists) return
     if (job.recordingId === undefined) return
-    const result = await bounded(
-      FileSystem.uploadAsync(`${grant.baseUrl}/thumbnail.jpg`, thumbnailPath, {
-        httpMethod: 'PUT',
-        uploadType: FileSystem.FileSystemUploadType.BINARY_CONTENT,
-        headers: {
-          Authorization: `Bearer ${grant.token}`,
-          'Content-Type': 'image/jpeg',
-        },
-        sessionType: FileSystem.FileSystemSessionType.FOREGROUND,
-      }),
-      30_000,
-    )
+    const task = FileSystem.createUploadTask(`${grant.baseUrl}/thumbnail.jpg`, thumbnailPath, {
+      httpMethod: 'PUT',
+      uploadType: FileSystem.FileSystemUploadType.BINARY_CONTENT,
+      headers: {
+        Authorization: `Bearer ${grant.token}`,
+        'Content-Type': 'image/jpeg',
+      },
+      sessionType: FileSystem.FileSystemSessionType.FOREGROUND,
+    })
+    // A stuck native upload must never hold the shared queue lock.
+    const result = await bounded(task.uploadAsync(), 10_000, () => task.cancelAsync())
     if (result?.status !== 204)
       telemetry.warn('segment:thumbnail:failed', 'Stored frame upload failed', {
         localId: job.args.localId,

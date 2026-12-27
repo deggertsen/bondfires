@@ -54,6 +54,7 @@ vi.mock('expo-file-system/legacy', () => ({
       state.uploaded.push(path.split('/').pop() ?? '')
       await state.onUpload(path)
       if (state.hangSegment && path.endsWith('.m4s')) return new Promise(() => {})
+      if (state.failThumbnail && path.endsWith('thumbnail.jpg')) return { status: 500 }
       return { status: state.failSegment && path.endsWith('.m4s') ? state.failureStatus : 204 }
     },
   })),

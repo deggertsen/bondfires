@@ -991,51 +991,76 @@ export const getVideoUrlsBatch = action({
     return Promise.all(items.map((item) => resolvePlaybackUrls(ctx, item)))
   },
 })
-async function resolveThumbnailUrl(ctx: ActionCtx, args: VideoUrlRequest): Promise<ResolvedUrls> {
-  const imported = await importedUrls(ctx, args)
-  if (imported) return imported
+/** Resolves every request against one batched, shared-viewer query. */
+async function resolveThumbnailUrls(
+  ctx: ActionCtx,
+  args: readonly VideoUrlRequest[],
+): Promise<ResolvedUrls[]> {
+  const unavailable = () => args.map(() => unavailableUrls)
+  const userId = (await auth.getUserId(ctx)) ?? undefined
+  if (!userId) return unavailable()
   // Native recordings store their own frame. A response without one stays
   // empty: reusing another video's thumbnail can name the wrong speaker.
   // Requests for a spark still resolve the spark's own imported/recorded frame.
-  const id = args.bondfireVideoId ?? args.bondfireId
-  if (!id) return unavailableUrls
-  const userId = (await auth.getUserId(ctx)) ?? undefined
-  if (!userId) return unavailableUrls
-  const source = await ctx.runQuery(internal.segmentMedia.thumbnailSource, { recordId: id })
-  if (!source?.thumbnailChecksum) return unavailableUrls
-  try {
-    await ctx.runQuery(internal.segmentMedia.authorize, {
-      recordingId: source.recordingId,
-      userId,
-      operation: 'read',
-    })
-  } catch {
-    // Preserve batch isolation without handing an unauthorized viewer a frame.
-    return unavailableUrls
-  }
-  const token = await signCapability(
-    {
-      audience: MEDIA_AUDIENCE,
-      recordingId: source.recordingId,
-      userId,
-      operation: 'read',
-      expiresAt: Date.now() + 12 * 3600_000,
-    },
-    process.env.MEDIA_TOKEN_SECRET ?? '',
+  const ids = args
+    .map((item) => item.bondfireVideoId ?? item.bondfireId ?? null)
+    .filter((id): id is Id<'bondfires'> | Id<'bondfireVideos'> => id !== null)
+  if (ids.length === 0) return unavailable()
+  const deduped = [...new Set(ids)]
+  const candidates = (await ctx.runQuery(internal.segmentMedia.thumbnailBatch, {
+    recordIds: deduped,
+    userId,
+  })) as (
+    | { kind: 'import'; importId: Id<'mediaImports'> }
+    | { kind: 'recording'; recordingId: Id<'segmentRecordings'> }
+    | null
+  )[]
+  const byRecord = new Map(deduped.map((id, index) => [id, candidates[index] ?? null]))
+  return await Promise.all(
+    args.map(async (item) => {
+      const id = item.bondfireVideoId ?? item.bondfireId
+      if (!id) return unavailableUrls
+      const candidate = byRecord.get(id) ?? null
+      if (!candidate) return unavailableUrls
+      try {
+        if (candidate.kind === 'import') {
+          // Imported frames re-verify per item: legacy rows are few and this
+          // preserves the exact historical delivery path.
+          return (await importedUrls(ctx, item)) ?? unavailableUrls
+        }
+        const token = await signCapability(
+          {
+            audience: MEDIA_AUDIENCE,
+            recordingId: candidate.recordingId,
+            userId,
+            operation: 'read',
+            expiresAt: Date.now() + 12 * 3600_000,
+          },
+          process.env.MEDIA_TOKEN_SECRET ?? '',
+        )
+        return {
+          hdUrl: '',
+          previewUrl: '',
+          captionsUrl: '',
+          expiresIn: 12 * 3600,
+          thumbnailUrl: `${process.env.MEDIA_WORKER_URL}/v1/${candidate.recordingId}/thumbnail.jpg?token=${encodeURIComponent(token)}`,
+        }
+      } catch {
+        // Preserve batch isolation without handing an unauthorized viewer a frame.
+        return unavailableUrls
+      }
+    }),
   )
-  return {
-    hdUrl: '',
-    previewUrl: '',
-    captionsUrl: '',
-    expiresIn: 12 * 3600,
-    thumbnailUrl: `${process.env.MEDIA_WORKER_URL}/v1/${source.recordingId}/thumbnail.jpg?token=${encodeURIComponent(token)}`,
-  }
 }
-export const getThumbnailUrl = action({ args: videoUrlArgs, handler: resolveThumbnailUrl })
+export const getThumbnailUrl = action({
+  args: videoUrlArgs,
+  handler: (ctx, args) =>
+    resolveThumbnailUrls(ctx, [args]).then((urls) => urls[0] ?? unavailableUrls),
+})
 export const getThumbnailUrlsBatch = action({
   args: { items: v.array(v.object(videoUrlArgs)) },
   handler: async (ctx, { items }) => {
     if (items.length > 50) throwUserError('Too many thumbnails requested')
-    return Promise.all(items.map((item) => resolveThumbnailUrl(ctx, item)))
+    return resolveThumbnailUrls(ctx, items)
   },
 })

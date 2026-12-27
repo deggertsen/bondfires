@@ -237,6 +237,9 @@ export function SegmentRecordScreen({
     busy.current = true
     recording.current = false
     setPhase('saving')
+    // Registered before native stop so an already-running pass that reaches
+    // completion still reserves the extractor its short grace window.
+    expectSegmentThumbnail(localId.current)
     try {
       await enqueue(async () => {
         await BondfireLivePublisher.stopSegmentRecording()
@@ -246,7 +249,6 @@ export function SegmentRecordScreen({
       // Best-effort frame for the row thumbnail. It must never delay the
       // upload: fire it once media is durable, let the upload queue pick it
       // up at completion, and let a failure leave the row on its fallback art.
-      expectSegmentThumbnail(localId.current)
       void BondfireLivePublisher.extractSegmentThumbnail(localId.current)
         .then((extracted) => {
           if (!extracted) telemetry.info('segment:thumbnail:skipped', 'No stored frame')

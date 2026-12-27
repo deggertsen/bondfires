@@ -31,23 +31,21 @@ describe('thumbnail batch lifecycle', () => {
     expect(request).toHaveBeenCalledTimes(2)
   })
 
-  it('deduplicates in-flight work and preserves a successful null result', async () => {
-    let finish: (result: unknown) => void = () => {}
-    request.mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          finish = resolve
-        }),
-    )
+  it('settles repeated empty results as final after short retries', async () => {
+    vi.useFakeTimers()
+    request.mockResolvedValue([{ thumbnailUrl: null }])
     const hook = useBondfireThumbnails({ enabled: true })
-    const first = hook.ensureThumbnailUrls([fire])
     await hook.ensureThumbnailUrls([fire])
-    expect(request).toHaveBeenCalledOnce()
-    finish([{ thumbnailUrl: null }])
-    await first
-    await hook.ensureThumbnailUrls([fire])
-    expect(request).toHaveBeenCalledOnce()
+    // An empty result stays unrendered while its retry window cools.
+    expect(hook.thumbnailUrls$.peek()).toEqual({})
+    // Each cooling window schedules exactly one more attempt; a handful of
+    // misses then settles as final so later passes stop re-requesting.
+    await vi.runAllTimersAsync()
+    expect(request).toHaveBeenCalledTimes(4)
     expect(hook.thumbnailUrls$.peek()).toEqual({ 'bondfire:fire': null })
+    await hook.ensureThumbnailUrls([fire])
+    expect(request).toHaveBeenCalledTimes(4)
+    vi.useRealTimers()
   })
 
   it('does not let an old generation repopulate the cache or unlock newer requests', async () => {

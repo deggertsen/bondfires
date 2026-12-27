@@ -76,6 +76,17 @@ async function digestChecksum(bytes: Uint8Array): Promise<string> {
   )
 }
 
+/**
+ * Accepts real JPEG bytes only. A rejected upload is not stored, so it can
+ * never occupy the immutable key or suppress a later frame/backfill.
+ */
+function validateThumbnail(bytes: Uint8Array): boolean {
+  const header = bytes[0] === 0xff && bytes[1] === 0xd8
+  const tail =
+    bytes.length > 4 && bytes[bytes.length - 2] === 0xff && bytes[bytes.length - 1] === 0xd9
+  return header && tail
+}
+
 /** Immutable stored frame. Returns a conflict response when another frame exists. */
 async function storeThumbnail(
   env: Env,
@@ -83,6 +94,7 @@ async function storeThumbnail(
   bytes: Uint8Array,
   checksum: string,
 ): Promise<Response | null> {
+  if (!validateThumbnail(bytes)) return new Response('Invalid thumbnail', { status: 400 })
   const existing = await env.VIDEO.head(key)
   if (existing && existing.customMetadata?.checksum !== checksum)
     return new Response('Thumbnail conflict', { status: 409 })

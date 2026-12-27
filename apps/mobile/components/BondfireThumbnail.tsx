@@ -2,6 +2,7 @@ import { BondfireRow, type BondfireRowProps, UserAvatar } from '@bondfires/ui'
 import { Flame } from '@bondfires/ui/icons'
 import { useValue } from '@legendapp/state/react'
 import { Image } from 'expo-image'
+import { useState } from 'react'
 import type { BondfireThumbnailFields } from '../lib/bondfireThumbnails'
 import {
   getBondfireThumbnailPlayback,
@@ -71,14 +72,18 @@ export function BondfireThumbnailContent({
   fallbackSize = 18,
 }: BondfireThumbnailSubscriptionProps & { fallbackSize?: number }) {
   const thumbnailUrl = useBondfireThumbnailUrl({ bondfire, thumbnailUrls$ })
+  // A signed URL that fails to download falls back instead of a blank tile;
+  // tracking the failed URL resets automatically when the URL changes.
+  const [failedUrl, setFailedUrl] = useState<string | null>(null)
 
-  if (thumbnailUrl) {
+  if (thumbnailUrl && failedUrl !== thumbnailUrl) {
     return (
       <Image
         source={{ uri: thumbnailUrl }}
         style={{ width: '100%', height: '100%' }}
         contentFit="cover"
         cachePolicy="memory-disk"
+        onError={() => setFailedUrl(thumbnailUrl)}
       />
     )
   }
