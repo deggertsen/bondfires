@@ -2,8 +2,8 @@ import Apple from '@auth/core/providers/apple'
 import Google from '@auth/core/providers/google'
 import Resend from '@auth/core/providers/resend'
 import { Password } from '@convex-dev/auth/providers/Password'
-import { scrypt } from 'hash-wasm'
 import { convexAuth } from '@convex-dev/auth/server'
+import { scrypt } from 'hash-wasm'
 import { internal } from './_generated/api'
 import type { Id } from './_generated/dataModel'
 import type { ActionCtx, MutationCtx, QueryCtx } from './_generated/server'
@@ -43,11 +43,7 @@ function constantTimeHexEqual(a: string, b: string): boolean {
   return diff === 0
 }
 
-async function deriveScryptHex(
-  password: string,
-  salt: string,
-  blockSize: number,
-): Promise<string> {
+async function deriveScryptHex(password: string, salt: string, blockSize: number): Promise<string> {
   return scrypt({
     password: password.normalize('NFKC'),
     salt,
