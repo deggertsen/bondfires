@@ -28,6 +28,8 @@ import {
   presenceTop,
 } from '../_lib/liveWatch'
 import type { ThreadCatchUp } from '../_lib/threadCatchUp'
+import type { PlaybackBarState } from '../_lib/videoPlayerState'
+import { PlaybackScrubBar } from './PlaybackScrubBar'
 import { ThreadBrowser } from './ThreadBrowser'
 import { VideoPlayer, type VideoPlayerHandle } from './VideoPlayer'
 
@@ -119,6 +121,17 @@ export function BondfirePlaybackScreen({
     )
   }, [])
   const activeVideoPlayerRef = useRef<VideoPlayerHandle>(null)
+  // One scrub bar for the whole pager; the active page publishes into it.
+  const playbackBar$ = useObservable<PlaybackBarState>({
+    visible: false,
+    canSeek: false,
+    scrubbing: false,
+    progress: 0,
+    elapsedMs: 0,
+    durationMs: 0,
+    heatmap: null,
+  })
+  const getActivePlayer = useCallback(() => activeVideoPlayerRef.current, [])
   const respondNavigationPendingRef = useRef(false)
   const totalVideos = videoItems.length
   const canRespond = viewerMayRecordResponse({
@@ -268,10 +281,13 @@ export function BondfirePlaybackScreen({
               onEffectiveRateChange={onEffectiveRateChange}
               onRespond={canRespond ? handleRespond : undefined}
               nextCreatorName={videoItems[index + 1]?.creatorName}
+              playbackBar$={index === currentVideoIndex ? playbackBar$ : undefined}
             />
           )}
           horizontal
           pagingEnabled
+          // The scrub bar sits outside the pager, so drags never reach it;
+          // this is a backstop for any touch that slips through mid-scrub.
           scrollEnabled={!isScrubbing}
           showsHorizontalScrollIndicator={false}
           snapToInterval={SCREEN_WIDTH}
@@ -308,6 +324,8 @@ export function BondfirePlaybackScreen({
             <ChevronRight size={32} color={OVERLAY_COLORS.textPrimary} />
           </YStack>
         )}
+
+        <PlaybackScrubBar bar$={playbackBar$} getPlayer={getActivePlayer} />
 
         <ThreadBrowser
           key={`browser-${bondfireId}`}
