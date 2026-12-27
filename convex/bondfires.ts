@@ -33,7 +33,7 @@ import {
 import { throwUserError } from './errors'
 import { deleteBondfireInviteArtifacts } from './inviteArtifacts'
 import { addInviteBadgesToBondfires } from './inviteBadges'
-import { getLatestResponsePlayback } from './lib/latestResponsePlayback'
+import { getLatestResponsePlaybackWithCreator } from './lib/latestResponsePlayback'
 import { boundedInteger, boundedScanSize } from './lib/queryBounds'
 import { cancelSegmentMedia } from './lib/segmentMediaCleanup'
 import { deleteThreadMemberships, recordThreadParticipant } from './lib/threadMembership'
@@ -242,7 +242,7 @@ async function decorateFeedPage(ctx: QueryCtx, bondfires: Doc<'bondfires'>[], li
     selectedBondfires.map(async (bondfire) => {
       const [campLabel, latestResponse, hasNewReactions] = await Promise.all([
         resolveCampLabel(ctx, bondfire),
-        getLatestResponsePlayback(ctx, bondfire._id, viewer),
+        getLatestResponsePlaybackWithCreator(ctx, bondfire._id, viewer),
         hasNewReactionsForViewer(ctx, bondfire, userId),
       ])
       return {
@@ -252,6 +252,8 @@ async function decorateFeedPage(ctx: QueryCtx, bondfires: Doc<'bondfires'>[], li
         latestResponseBondfireVideoId: latestResponse?.bondfireVideoId,
         latestResponseMuxPlaybackId: latestResponse?.muxPlaybackId,
         latestResponseMuxPlaybackPolicy: latestResponse?.muxPlaybackPolicy,
+        latestResponseCreatorName: latestResponse?.creatorName,
+        latestResponseCreatorPhotoUrl: latestResponse?.creatorPhotoUrl,
       }
     }),
   )
@@ -345,7 +347,7 @@ export const listByCamp = query({
     const withCampLabels = await Promise.all(
       filtered.map(async (bondfire) => {
         const [latestResponse, hasNewReactions] = await Promise.all([
-          getLatestResponsePlayback(ctx, bondfire._id, viewer),
+          getLatestResponsePlaybackWithCreator(ctx, bondfire._id, viewer),
           hasNewReactionsForViewer(ctx, bondfire, userId),
         ])
         return {
@@ -355,6 +357,8 @@ export const listByCamp = query({
           latestResponseBondfireVideoId: latestResponse?.bondfireVideoId,
           latestResponseMuxPlaybackId: latestResponse?.muxPlaybackId,
           latestResponseMuxPlaybackPolicy: latestResponse?.muxPlaybackPolicy,
+          latestResponseCreatorName: latestResponse?.creatorName,
+          latestResponseCreatorPhotoUrl: latestResponse?.creatorPhotoUrl,
         }
       }),
     )

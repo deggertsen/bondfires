@@ -1343,6 +1343,9 @@ export default defineSchema({
     maxDuration: v.number(),
     initChecksum: v.optional(v.string()),
     finalCount: v.optional(v.number()),
+    // Presence + immutability marker for the stored R2 frame
+    // ({recordingId}/thumbnail.jpg). Written after the Worker stores it.
+    thumbnailChecksum: v.optional(v.string()),
     createdAt: v.number(),
     updatedAt: v.number(),
   })

@@ -4,6 +4,9 @@ export const INTERNAL_CONVEX_URL = 'https://lovely-malamute-525.convex.cloud'
 export const MAX_SEGMENT_BYTES = 8 * 1024 * 1024
 export const MAX_SEGMENTS = 1800
 export const MAX_RECORDING_SECONDS = 60 * 60
+/** Stored recording frame: single 400px-wide JPEG. */
+export const MAX_THUMBNAIL_BYTES = 512 * 1024
+export const THUMBNAIL_NAME = 'thumbnail.jpg'
 export const SEGMENT_NAME = /^segment-(\d{6})\.m4s$/
 export type MediaCapability = {
   audience: typeof MEDIA_AUDIENCE

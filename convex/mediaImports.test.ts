@@ -178,34 +178,54 @@ describe('historical media imports', () => {
     expect(fetch).not.toHaveBeenCalled()
   })
 
-  it('falls back to an authorized imported spark thumbnail for a native R2 response', async () => {
+  it('serves native R2 responses from their own recording, never the spark import', async () => {
     vi.stubEnv('MEDIA_TOKEN_SECRET', 'x'.repeat(32))
     vi.stubEnv('MEDIA_WORKER_URL', 'https://media.test')
+    vi.stubEnv('CONVEX_CLOUD_URL', 'https://lovely-malamute-525.convex.cloud')
+    vi.stubEnv('INTERNAL_SEGMENT_MEDIA', '1')
     const { t, owner, viewer, recordId, importId, activate } = await fixture()
     await activate()
+    const recordingId = await t.run(async (ctx) =>
+      ctx.db.insert('segmentRecordings', {
+        userId: owner,
+        localId: 'native',
+        status: 'ready',
+        segmentCount: 1,
+        duration: 3,
+        maxDuration: 60,
+        createdAt: 3,
+        updatedAt: 3,
+      }),
+    )
     const responseId = await t.run(async (ctx) =>
-      ctx.db.insert('bondfireVideos', {
+      await ctx.db.insert('bondfireVideos', {
         bondfireId: recordId,
         userId: owner,
         sequenceNumber: 1,
         videoStatus: 'ready',
         createdAt: 3,
-        segmentRecordingId: await ctx.db.insert('segmentRecordings', {
-          userId: owner,
-          localId: 'native',
-          status: 'ready',
-          segmentCount: 1,
-          duration: 3,
-          maxDuration: 60,
-          createdAt: 3,
-          updatedAt: 3,
-        }),
+        segmentRecordingId: recordingId,
       }),
     )
-    const result = await t.withIdentity({ subject: viewer }).action(api.videos.getThumbnailUrl, {
-      bondfireId: recordId,
-      bondfireVideoId: responseId,
+    // Mirror begin(): link the recording back to its response.
+    await t.run((ctx) => ctx.db.patch(recordingId, { responseId }))
+    const client = t.withIdentity({ subject: viewer })
+    const request = { bondfireId: recordId, bondfireVideoId: responseId }
+    // Without a stored frame there is no thumbnail, and the spark's imported
+    // frame is never reused: it can show the wrong speaker.
+    expect((await client.action(api.videos.getThumbnailUrl, request)).thumbnailUrl).toBe('')
+    const checksum = 'b'.repeat(64)
+    await t.mutation(internal.segmentMedia.markThumbnail, {
+      recordingId,
+      checksum,
+      size: 1000,
     })
-    expect(result.thumbnailUrl).toContain(`/imports/${importId}/thumbnail.jpg?token=`)
+    const result = await client.action(api.videos.getThumbnailUrl, request)
+    expect(result.thumbnailUrl).toContain(`/v1/${recordingId}/thumbnail.jpg?token=`)
+    expect(result.thumbnailUrl).not.toContain(`/imports/${importId}`)
+    // The spark's own request still resolves its imported frame.
+    expect(
+      (await client.action(api.videos.getThumbnailUrl, { bondfireId: recordId })).thumbnailUrl,
+    ).toContain(`/imports/${importId}/thumbnail.jpg?token=`)
   })
 })

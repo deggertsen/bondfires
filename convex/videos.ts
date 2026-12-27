@@ -32,6 +32,7 @@ import {
 } from './entitlements'
 import { throwUserError } from './errors'
 import { deleteBondfireInviteArtifacts } from './inviteArtifacts'
+import { MEDIA_AUDIENCE, signCapability } from '../packages/media/src/protocol'
 import { cancelSegmentMedia } from './lib/segmentMediaCleanup'
 import { deleteThreadMemberships, recordThreadParticipant } from './lib/threadMembership'
 import { canResumeUnrecordedDraft, isPlayableVideoRecord } from './lib/videoLifecycle'
@@ -972,6 +973,13 @@ const unavailableUrls = {
   captionsUrl: '',
   expiresIn: 0,
 }
+type ResolvedUrls = {
+  hdUrl: string
+  thumbnailUrl: string
+  previewUrl: string
+  captionsUrl: string
+  expiresIn: number
+}
 async function resolvePlaybackUrls(ctx: ActionCtx, args: VideoUrlRequest) {
   return (await importedUrls(ctx, args)) ?? unavailableUrls
 }
@@ -983,15 +991,48 @@ export const getVideoUrlsBatch = action({
     return Promise.all(items.map((item) => resolvePlaybackUrls(ctx, item)))
   },
 })
-async function resolveThumbnailUrl(ctx: ActionCtx, args: VideoUrlRequest) {
+async function resolveThumbnailUrl(
+  ctx: ActionCtx,
+  args: VideoUrlRequest,
+): Promise<ResolvedUrls> {
   const imported = await importedUrls(ctx, args)
   if (imported) return imported
-  // A new native recording has no imported thumbnail. Reuse the spark's
-  // imported thumbnail, without scanning old responses for a provider ID.
-  if (args.bondfireVideoId && args.bondfireId) {
-    return (await importedUrls(ctx, { bondfireId: args.bondfireId })) ?? unavailableUrls
+  // Native recordings store their own frame. A response without one stays
+  // empty: reusing another video's thumbnail can name the wrong speaker.
+  // Requests for a spark still resolve the spark's own imported/recorded frame.
+  const id = args.bondfireVideoId ?? args.bondfireId
+  if (!id) return unavailableUrls
+  const userId = (await auth.getUserId(ctx)) ?? undefined
+  if (!userId) return unavailableUrls
+  const source = await ctx.runQuery(internal.segmentMedia.thumbnailSource, { recordId: id })
+  if (!source?.thumbnailChecksum) return unavailableUrls
+  try {
+    await ctx.runQuery(internal.segmentMedia.authorize, {
+      recordingId: source.recordingId,
+      userId,
+      operation: 'read',
+    })
+  } catch {
+    // Preserve batch isolation without handing an unauthorized viewer a frame.
+    return unavailableUrls
   }
-  return unavailableUrls
+  const token = await signCapability(
+    {
+      audience: MEDIA_AUDIENCE,
+      recordingId: source.recordingId,
+      userId,
+      operation: 'read',
+      expiresAt: Date.now() + 12 * 3600_000,
+    },
+    process.env.MEDIA_TOKEN_SECRET ?? '',
+  )
+  return {
+    hdUrl: '',
+    previewUrl: '',
+    captionsUrl: '',
+    expiresIn: 12 * 3600,
+    thumbnailUrl: `${process.env.MEDIA_WORKER_URL}/v1/${source.recordingId}/thumbnail.jpg?token=${encodeURIComponent(token)}`,
+  }
 }
 export const getThumbnailUrl = action({ args: videoUrlArgs, handler: resolveThumbnailUrl })
 export const getThumbnailUrlsBatch = action({

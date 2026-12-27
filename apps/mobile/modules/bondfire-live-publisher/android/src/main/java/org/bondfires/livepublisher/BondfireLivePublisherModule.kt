@@ -326,6 +326,11 @@ class BondfireLivePublisherModule : Module() {
       endpoint.finish()
     }
 
+    AsyncFunction("extractSegmentThumbnail") Coroutine { localId: String ->
+      val context = appContext.reactContext ?: return@Coroutine false
+      SegmentThumbnail.extract(context, localId)
+    }
+
     AsyncFunction("startPreview") Coroutine { options: LivePublisherPreviewOptions ->
       // Camera preview only — nothing is connected or streamed until start() is called.
       if (streamer != null) {

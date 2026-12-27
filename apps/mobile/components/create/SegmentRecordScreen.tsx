@@ -14,6 +14,7 @@ import { api } from '../../../../convex/_generated/api'
 import type { Id } from '../../../../convex/_generated/dataModel'
 import { serializeSegmentCapture } from '../../lib/media/segmentCapture'
 import {
+  expectSegmentThumbnail,
   hasSavedDraftCapture,
   markSegmentCapture,
   prepareSegmentJob,
@@ -242,6 +243,15 @@ export function SegmentRecordScreen({
         await BondfireLivePublisher.stop()
       })
       markSegmentCapture(localId.current, false)
+      // Best-effort frame for the row thumbnail. It must never delay the
+      // upload: fire it once media is durable, let the upload queue pick it
+      // up at completion, and let a failure leave the row on its fallback art.
+      expectSegmentThumbnail(localId.current)
+      void BondfireLivePublisher.extractSegmentThumbnail(localId.current)
+        .then((extracted) => {
+          if (!extracted) telemetry.info('segment:thumbnail:skipped', 'No stored frame')
+        })
+        .catch(() => {})
       setPhase('saved')
       void runSegmentUploads(segmentUploadClient(client), userId)
     } catch (e) {

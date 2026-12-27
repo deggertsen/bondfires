@@ -126,6 +126,49 @@ function reportJob(
   snapshot.set(next.localId, next)
   publish()
 }
+/**
+ * Best-effort stored frame for the finished upload, never a video-upload
+ * concern: run after the finish acknowledgement, bounded on both ends, and
+ * failures leave the future row on its fallback artwork until a backfill.
+ */
+async function uploadThumbnailAfterFinish(
+  job: Job,
+  grant: { token: string; baseUrl: string },
+) {
+  const thumbnailPath = `${segmentDirectory(job.args.localId)}thumbnail.jpg`
+  try {
+    if (expectedThumbnails.has(job.args.localId)) {
+      // The capture-side extractor may still be picking its frame.
+      for (let attempt = 0; attempt < 10; attempt += 1) {
+        if ((await FileSystem.getInfoAsync(thumbnailPath)).exists) break
+        await new Promise((resolve) => setTimeout(resolve, 250))
+      }
+      expectedThumbnails.delete(job.args.localId)
+    }
+    if (!(await FileSystem.getInfoAsync(thumbnailPath)).exists) return
+    if (job.recordingId === undefined) return
+    const result = await bounded(
+      FileSystem.uploadAsync(`${grant.baseUrl}/thumbnail.jpg`, thumbnailPath, {
+        httpMethod: 'PUT',
+        uploadType: FileSystem.FileSystemUploadType.BINARY_CONTENT,
+        headers: {
+          Authorization: `Bearer ${grant.token}`,
+          'Content-Type': 'image/jpeg',
+        },
+        sessionType: FileSystem.FileSystemSessionType.FOREGROUND,
+      }),
+      30_000,
+    )
+    if (result?.status !== 204)
+      telemetry.warn('segment:thumbnail:failed', 'Stored frame upload failed', {
+        localId: job.args.localId,
+        recordingId: job.recordingId,
+        status: result?.status,
+      })
+  } catch {
+    // Never surface or delay anything for a failed optional frame.
+  }
+}
 const failures = new Map<string, { message: string; reportedAt: number }>()
 export function segmentUploadError(localId: string) {
   return failures.get(localId)?.message ?? null
@@ -184,6 +227,16 @@ async function readFinalCount(dir: string): Promise<number | undefined> {
   if (!Number.isSafeInteger(count) || count < 1) throw new UploadFailure('invalid_finish_marker')
   return count
 }
+/**
+ * Local ids whose capture path is writing a stored frame right now. The upload
+ * queue gives those a short grace window at completion so the best-effort
+ * frame still ships with the recording instead of relying on a later backfill.
+ */
+const expectedThumbnails = new Set<string>()
+export function expectSegmentThumbnail(localId: string) {
+  expectedThumbnails.add(localId)
+}
+
 /** An empty preview journal is resumable; actual local media must upload, never be overwritten. */
 export async function hasSavedDraftCapture(userId: string, draftBondfireId: string) {
   if (!(await FileSystem.getInfoAsync(root)).exists) return false
@@ -407,6 +460,7 @@ export async function runSegmentUploads(
               recordingId: job.recordingId,
               segmentCount: finalCount,
             })
+            await uploadThumbnailAfterFinish(job, grant)
             await FileSystem.deleteAsync(`${root}${name}`, { idempotent: true })
             await FileSystem.deleteAsync(`${root}${name}.tmp`, { idempotent: true })
             await FileSystem.deleteAsync(dir, { idempotent: true })

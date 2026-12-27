@@ -107,6 +107,10 @@ public class BondfireLivePublisherModule: Module {
       return try await publisher.stopSegmentRecording()
     }
 
+    AsyncFunction("extractSegmentThumbnail") { (localId: String) -> Bool in
+      await SegmentThumbnail.extract(localId: localId)
+    }
+
     AsyncFunction("startCapture") { (options: LivePublisherStartOptions) in
       let publisher = try await MainActor.run { try self.ensurePublisher() }
       await MainActor.run { BondfireLivePublisherView.current?.attachPreviewIfAvailable() }

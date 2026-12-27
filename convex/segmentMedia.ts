@@ -3,6 +3,7 @@ import { mediaBackendEnabled } from '../packages/media/src/environment'
 import {
   MAX_SEGMENT_BYTES,
   MAX_SEGMENTS,
+  MAX_THUMBNAIL_BYTES,
   MEDIA_AUDIENCE,
   signCapability,
 } from '../packages/media/src/protocol'
@@ -821,5 +822,81 @@ export const captions = internalQuery({
     if (!row || row.segmentRecordingId !== recording._id) return { captionsVtt: null }
     const body = await readTranscriptBody(ctx, row)
     return { captionsVtt: body.captionsVtt ?? null }
+  },
+})
+
+/** Record id → its stored-frame recording, without touching viewer authorization. */
+export const thumbnailSource = internalQuery({
+  args: { recordId: v.union(v.id('bondfires'), v.id('bondfireVideos')) },
+  handler: async (ctx, { recordId }) => {
+    const record = await ctx.db.get(recordId)
+    if (!record?.segmentRecordingId) return null
+    const recording = await ctx.db.get(record.segmentRecordingId)
+    if (recording?.status !== 'ready') return null
+    return { recordingId: recording._id, thumbnailChecksum: recording.thumbnailChecksum ?? null }
+  },
+})
+
+/**
+ * Private stored-frame read uses the same current membership/moderation/deletion
+ * checks as video playback. A recording someone can no longer open loses the
+ * frame too.
+ */
+export const readThumbnail = internalQuery({
+  args: { recordingId: v.id('segmentRecordings'), userId: v.id('users') },
+  handler: async (ctx, args) => {
+    requireSegmentMedia()
+    const recording = await ctx.db.get(args.recordingId)
+    if (!recording) throw new Error('Forbidden')
+    await linkedAccess(ctx, recording, args.userId)
+    if (!recording.thumbnailChecksum) return { exists: false, checksum: null }
+    return { exists: true, checksum: recording.thumbnailChecksum }
+  },
+})
+
+/**
+ * Record the stored frame after the Worker verified and stored the upload.
+ * Upload-owner receipts may land while the recording is still uploading; a
+ * backfill always marks finished recordings. The frame is immutable: the first
+ * checksum wins and conflicting marks are rejected.
+ */
+export const markThumbnail = internalMutation({
+  args: {
+    recordingId: v.id('segmentRecordings'),
+    checksum: v.string(),
+    size: v.number(),
+  },
+  handler: async (ctx, args) => {
+    requireSegmentMedia()
+    const recording = await ctx.db.get(args.recordingId)
+    if (!recording || recording.status === 'cancelled') throw new Error('Forbidden')
+    if (
+      !/^[a-f0-9]{64}$/.test(args.checksum) ||
+      !Number.isInteger(args.size) ||
+      args.size < 1 ||
+      args.size > MAX_THUMBNAIL_BYTES
+    )
+      throw new Error('Invalid thumbnail')
+    if (recording.thumbnailChecksum === args.checksum) return
+    if (recording.thumbnailChecksum) throw new Error('Conflicting thumbnail')
+    await ctx.db.patch(recording._id, { thumbnailChecksum: args.checksum, updatedAt: Date.now() })
+  },
+})
+
+const BACKFILL_PAGE_SIZE = 100
+/** Idempotent backfill discovery: ready recordings without a stored frame yet. */
+export const backfillPage = internalQuery({
+  args: { cursor: v.union(v.string(), v.null()) },
+  handler: async (ctx, { cursor }) => {
+    requireSegmentMedia()
+    const candidates = ctx.db
+      .query('segmentRecordings')
+      .withIndex('by_status_created', (q) => q.eq('status', 'ready'))
+      .order('desc')
+    const page = await candidates.paginate({ cursor: cursor ?? null, numItems: BACKFILL_PAGE_SIZE })
+    const recordingIds = page.page
+      .filter((recording) => recording.segmentCount > 0 && !recording.thumbnailChecksum)
+      .map(({ _id }) => _id)
+    return { recordingIds, cursor: page.isDone ? null : page.continueCursor }
   },
 })

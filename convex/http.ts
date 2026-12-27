@@ -76,6 +76,11 @@ http.route({
           }),
         )
       }
+      if (body.operation === 'readThumbnail' && claims.operation === 'read') {
+        return Response.json(
+          await ctx.runQuery(internal.segmentMedia.readThumbnail, { recordingId, userId }),
+        )
+      }
       if (claims.operation !== 'upload') throw new Error('Forbidden')
       const recording = await ctx.runQuery(internal.segmentMedia.authorize, {
         recordingId,
@@ -84,10 +89,11 @@ http.route({
       })
       if (body.operation === 'authorizeUpload') {
         if (
-          !Number.isInteger(body.index) ||
-          body.index < -1 ||
-          body.index > recording.segmentCount ||
-          (recording.finalCount !== undefined && body.index >= recording.finalCount)
+          body.kind !== 'thumbnail' &&
+          (!Number.isInteger(body.index) ||
+            body.index < -1 ||
+            body.index > recording.segmentCount ||
+            (recording.finalCount !== undefined && body.index >= recording.finalCount))
         )
           throw new Error('Forbidden')
       } else if (body.operation === 'receipt') {
@@ -98,6 +104,12 @@ http.route({
           duration: body.duration,
           size: body.size,
           checksum: body.checksum,
+        })
+      } else if (body.operation === 'thumbnailReceipt') {
+        await ctx.runMutation(internal.segmentMedia.markThumbnail, {
+          recordingId,
+          checksum: body.checksum,
+          size: body.size,
         })
       } else throw new Error('Forbidden')
       return Response.json({ complete: false, segments: [] })
