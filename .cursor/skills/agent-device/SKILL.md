@@ -14,7 +14,7 @@ Use `agent-device` for local mobile QA on machines that have Xcode and/or Androi
 
 - [agent-device docs](https://agent-device.dev/)
 - [agent-device GitHub](https://github.com/callstackincubator/agent-device)
-- Repository root `AGENTS.md` for stack, dev commands, and the **Test Account** login
+- Repository root `AGENTS.md` for stack, dev commands, and where the **Test Account** credentials are read from (macOS keychain; not committed)
 
 ## Preconditions
 
@@ -86,8 +86,9 @@ agent-device ensure-simulator --platform ios --device "iPhone 16" --boot
 agent-device open Bondfires --platform ios --device "iPhone 16" --session bondfires-ios --relaunch
 agent-device snapshot -i -c --session bondfires-ios
 agent-device press @e3 --session bondfires-ios
-agent-device fill @e7 "demavrick24@hotmail.com" --session bondfires-ios
-# password: see AGENTS.md → Test Account
+agent-device fill @e7 "$(security find-generic-password -s bondfires-qa-email -w)" --session bondfires-ios
+# then fill the password field the same way, from the keychain:
+#   security find-generic-password -s bondfires-qa-password -w
 agent-device wait @e9 5000 --session bondfires-ios
 agent-device diff snapshot -i -c --session bondfires-ios
 agent-device screenshot /tmp/bondfires-ios.png --session bondfires-ios
