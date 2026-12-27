@@ -35,7 +35,7 @@ export function isMalformedNativePushToken(token: string, type: NativeTokenType)
     return true
   }
   if (type === 'apns') return !/^(?:[a-fA-F0-9]{2})+$/.test(token)
-  return /[\[\]{}]/.test(token)
+  return /[[\]{}]/.test(token)
 }
 
 export interface PushSendResult {

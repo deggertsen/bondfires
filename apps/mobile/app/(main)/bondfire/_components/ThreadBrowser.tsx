@@ -1,6 +1,6 @@
+import { appStore$ } from '@bondfires/app'
 import { Button, ReactionChip, Text, UserAvatar } from '@bondfires/ui'
 import { Bell, Check, ChevronDown, ChevronUp, Flame, Share2 } from '@bondfires/ui/icons'
-import { appStore$ } from '@bondfires/app'
 import { useObservable, useValue } from '@legendapp/state/react'
 import { useCallback, useEffect, useMemo, useRef } from 'react'
 import { FlatList, Pressable } from 'react-native'
