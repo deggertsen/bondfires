@@ -90,8 +90,8 @@ with Metro symbolication for minified Hermes frames when investigating a report.
 Install Maestro, build/install a preview binary and use staging credentials:
 
 ```bash
-export MAESTRO_TEST_EMAIL='<staging account>'
-export MAESTRO_TEST_PASSWORD='<staging password>'
+export MAESTRO_TEST_EMAIL="$(security find-generic-password -s bondfires-qa-email -w)"
+export MAESTRO_TEST_PASSWORD="$(security find-generic-password -s bondfires-qa-password -w)"
 yarn smoke:mobile
 ```
 

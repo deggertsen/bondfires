@@ -41,10 +41,19 @@ yarn dev:android      # Android
 
 Dedicated agent/test login for signing into the mobile app during QA. Use this account for automated and manual testing — do not use personal or production-owner accounts.
 
-| Field | Value |
-|-------|-------|
-| Email | `demavrick24@hotmail.com` |
-| Password | `vyzBPj4PT*r` |
+Credentials are **not committed** (this is a public repo). They live in the QA machine's macOS login keychain and are read at runtime:
+
+```bash
+security find-generic-password -s bondfires-qa-email -w
+security find-generic-password -s bondfires-qa-password -w
+```
+
+On a new QA machine, create the two items locally (values go only into the interactive prompt — never into files, chat, commits, or PRs):
+
+```bash
+security add-generic-password -U -s bondfires-qa-email -a bondfires -w
+security add-generic-password -U -s bondfires-qa-password -a bondfires -w
+```
 
 The app targets **prod** Convex by default (`apps/mobile/.env`), so actions while logged in create real prod data. Prefer low-impact flows (browsing, drafts, personal camps) unless the task explicitly requires writes.
 
