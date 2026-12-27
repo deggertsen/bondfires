@@ -287,6 +287,9 @@ export function PlaybackScrubBar({
   const visible = useValue(bar$.visible)
   const canSeek = useValue(bar$.canSeek)
   const heatmap = useValue(bar$.heatmap)
+  // Read here and mount the bubble conditionally: its progress/elapsed
+  // subscriptions then exist only while a drag is live.
+  const scrubbing = useValue(bar$.scrubbing)
   const getPlayerRef = useRef(getPlayer)
   getPlayerRef.current = getPlayer
   const stripWidthRef = useRef(SCREEN_WIDTH)
@@ -319,7 +322,10 @@ export function PlaybackScrubBar({
       bar$.scrubbing.set(false)
       if (!player) return
       const releasePageX = gestureState.moveX > 0 ? gestureState.moveX : evt.nativeEvent.pageX
-      show(player.endScrub(fractionAt(releasePageX)))
+      // A touch terminated without moving has no release pageX; a NaN fraction
+      // would seek the player to NaN, so end without a final seek instead.
+      const releaseFraction = Number.isFinite(releasePageX) ? fractionAt(releasePageX) : null
+      show(player.endScrub(releaseFraction))
     }
     const canScrub = () => getPlayerRef.current()?.canScrub() ?? false
 
@@ -388,10 +394,12 @@ export function PlaybackScrubBar({
         </YStack>
       ) : null}
 
-      <ScrubTimeBubble
-        bar$={bar$}
-        bottom={stripBottom + TRACK_CENTER + (heatmap ? HEATMAP_STRIP_HEIGHT + 16 : 20)}
-      />
+      {scrubbing ? (
+        <ScrubTimeBubble
+          bar$={bar$}
+          bottom={stripBottom + TRACK_CENTER + (heatmap ? HEATMAP_STRIP_HEIGHT + 16 : 20)}
+        />
+      ) : null}
     </>
   )
 }
