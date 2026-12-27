@@ -3,7 +3,10 @@ import { act, create } from 'react-test-renderer'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Id } from '../../../../convex/_generated/dataModel'
 import { ThreadBrowser } from '../../app/(main)/bondfire/_components/ThreadBrowser'
-import type { BondfireVideoItem, ThreadParticipant } from '../../app/(main)/bondfire/_lib/bondfireDetailHelpers'
+import type {
+  BondfireVideoItem,
+  ThreadParticipant,
+} from '../../app/(main)/bondfire/_lib/bondfireDetailHelpers'
 import { getThreadCatchUp } from '../../app/(main)/bondfire/_lib/threadCatchUp'
 
 vi.mock('@bondfires/ui', () => ({
