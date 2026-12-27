@@ -20,6 +20,10 @@ vi.mock('@bondfires/ui/icons', () => ({
   Flame: 'Flame',
   Share2: 'Share2',
 }))
+vi.mock('@bondfires/app', async () => {
+  const { observable } = await import('@legendapp/state')
+  return { appStore$: observable({ userId: undefined }) }
+})
 vi.mock('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ bottom: 0 }) }))
 vi.mock('tamagui', async () => {
   const { createElement } = await import('react')
