@@ -28,15 +28,13 @@ export async function requireUgcPermission(ctx: DbCtx, userId: Id<'users'>) {
 }
 
 export function initialModerationStatus(
-  camp: Doc<'camps'> | null,
-  personalCamp: boolean,
-): 'pending_review' | 'approved' {
-  // Publicly discoverable UGC is held for human review. Invite-only and Hearth
-  // content stays private-by-membership and is immediately available to its
-  // intended participants, while remaining reportable and blockable.
-  if (!personalCamp && camp && (camp.access === 'open' || camp.access === 'approval')) {
-    return 'pending_review'
-  }
+  _camp: Doc<'camps'> | null,
+  _personalCamp: boolean,
+): 'approved' {
+  // Moderation is currently report-driven: UGC publishes immediately and no
+  // pre-publication hold is applied, regardless of camp access level. This
+  // stays a single seam so a pre-publication queue can be reintroduced by
+  // access level later without touching every write path.
   return 'approved'
 }
 

@@ -6,11 +6,12 @@ and store declarations.
 
 ## Publication policy
 
-- New videos and responses in `open` or `approval` camps enter `pending_review`. Only the creator
-  and administrators can see them until an administrator approves them in Profile → Safety
-  moderation.
-- Invite-only camp and Hearth content is immediately available only to its intended participants.
-  It is not pre-reviewed, but participants can report the content or user and block the user.
+- Review is report-driven: new videos and responses publish immediately in all camps and Hearths;
+  nothing is auto-held for pre-publication review. `convex/contentSafety.ts
+  initialModerationStatus` remains the single seam for reintroducing a pre-publication queue by
+  camp access level when scale or review staffing requires it.
+- Participants can report the content or user and block the user. Admins review reports in Profile
+  → Safety moderation and can remove content or suspend accounts from there.
 - Missing moderation status is treated as approved for records created before this workflow.
 - Removing content hides it from everyone except its creator (for appeal context) and admins. The
   underlying Mux asset is retained until the normal retention/deletion process makes a final
@@ -48,8 +49,8 @@ Moving all public playback to signed URLs is the path to stronger revocation.
 
 - Deploy the backend together with a client containing the legal-acceptance gate. Older clients do
   not have the acceptance UI and will be unable to create UGC after backend enforcement starts.
-- Staff the public-content queue before enabling public acquisition. A pre-publication queue without
-  reviewer coverage will prevent public content from appearing.
+- Staff the report queue before enabling public acquisition. Report-driven review with no reviewer
+  coverage leaves reported content live until a reviewer resolves the report.
 - Configure on-call alerts for queue age, child-safety reports, email-delivery failures, and unusual
   report volume. The repository implements workflow state, not staffing or external alerts.
 - Review policy versions whenever Terms or Community Guidelines materially change. Increment both

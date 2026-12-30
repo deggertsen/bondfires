@@ -13,12 +13,9 @@ function camp(access: Doc<'camps'>['access']): Doc<'camps'> {
 }
 
 describe('UGC publication policy', () => {
-  it('holds publicly discoverable camp content for human review', () => {
-    expect(initialModerationStatus(camp('open'), false)).toBe('pending_review')
-    expect(initialModerationStatus(camp('approval'), false)).toBe('pending_review')
-  })
-
-  it('allows private and Hearth content for intended participants without a public queue', () => {
+  it('publishes content immediately; review is report-driven', () => {
+    expect(initialModerationStatus(camp('open'), false)).toBe('approved')
+    expect(initialModerationStatus(camp('approval'), false)).toBe('approved')
     expect(initialModerationStatus(camp('invite'), false)).toBe('approved')
     expect(initialModerationStatus(null, true)).toBe('approved')
   })
