@@ -1,7 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-const { storage } = vi.hoisted(() => ({ storage: new Map<string, string>() }))
+const { markSignInAdopting, storage } = vi.hoisted(() => ({
+  markSignInAdopting: vi.fn(),
+  storage: new Map<string, string>(),
+}))
 vi.mock('@bondfires/app', () => ({
+  appActions: { markSignInAdopting },
   mmkvStorage: {
     getItem: (key: string) => storage.get(key) ?? null,
     setItem: (key: string, value: string) => storage.set(key, value),
@@ -19,6 +23,7 @@ import {
 
 beforeEach(() => {
   storage.clear()
+  markSignInAdopting.mockClear()
   rememberSocialSignIn('google')
   cancelSocialSignIn()
 })
@@ -48,6 +53,7 @@ describe('social sign-in callback', () => {
     expect(first).toBe('/invite/test')
     expect(second).toBe(first)
     expect(signIn).toHaveBeenCalledExactlyOnceWith('google', { code: 'one-time-code' })
+    expect(markSignInAdopting).toHaveBeenCalledTimes(1)
     expect(registrationDestination()).toBe('/invite/test')
   })
   it('requires a locally initiated sign-in and rejects expired or cancelled flows', async () => {
@@ -68,6 +74,7 @@ describe('social sign-in callback', () => {
     await expect(
       finishSocialSignIn('failed', vi.fn().mockResolvedValue({ signingIn: false })),
     ).rejects.toThrow('Unable')
+    expect(markSignInAdopting).not.toHaveBeenCalled()
     expect(registrationDestination()).toBeUndefined()
   })
 })

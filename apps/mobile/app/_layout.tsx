@@ -32,6 +32,7 @@ import 'react-native-reanimated'
 import {
   type AppThemeName,
   appActions,
+  appSessionStore$,
   appStore$,
   appThemeColors,
   mmkvStorage,
@@ -170,6 +171,82 @@ function TelemetryInitializer() {
       toastActions.addToast('error', message, referenceId)
     })
   }, [mutationCreate, mutationCreateBatch])
+
+  return null
+}
+
+// ---------------------------------------------------------------------------
+// Sign-in adoption watchdog
+// ---------------------------------------------------------------------------
+
+// Handing sign-in tokens to the Convex client is a three-step handshake: the
+// auth provider stores the tokens, the WebSocket re-keys with them, and the
+// server confirms the session before users.current re-runs authenticated. That
+// handoff has been observed to stall silently in the wild — the server has
+// already created the session and returned tokens (verified in prod logs,
+// 2026-12-31), but the client keeps serving its cached unauthenticated
+// users.current and bounces the user back to sign-in in a loop. Only a kill +
+// relaunch recovered, because the launch path reads the stored tokens fresh and
+// builds a new socket.
+//
+// This watchdog makes the recovery automatic instead of user-manual: shortly
+// after a sign-in flow marks adoption (appActions.markSignInAdopting), if
+// server-confirmed auth hasn't landed, bump authEpoch — remounting
+// ConvexAuthProvider re-runs the proven restore-from-storage launch path in
+// place. One remount per sign-in attempt (remountedFor), telemetry breadcrumbs
+// on every outcome.
+const SIGN_IN_ADOPTION_HOLD_MS = 3_000
+
+function SignInAdoptionWatchdog() {
+  const { isAuthenticated, isLoading } = useConvexAuth()
+  const adoptionStartedAt = useValue(appSessionStore$.signInAdoption.startedAt)
+
+  useEffect(() => {
+    if (adoptionStartedAt === null) return
+
+    if (isAuthenticated) {
+      telemetry.breadcrumb('auth:adoptionResolved', {
+        requiredRemount: appSessionStore$.signInAdoption.remountedFor.peek() !== null,
+        elapsedMs: Date.now() - adoptionStartedAt,
+      })
+      appActions.clearSignInAdoption()
+      return
+    }
+
+    // The auth provider is still initializing (including the restore-from-storage
+    // run after our own remount) — not a stall; let it settle.
+    if (isLoading) return
+    // One remount per sign-in attempt: if the remounted provider still can't
+    // confirm, leave the user on the login screen to retry — don't bounce-loop.
+    if (appSessionStore$.signInAdoption.remountedFor.peek() !== null) return
+
+    const elapsed = Date.now() - adoptionStartedAt
+    if (elapsed < SIGN_IN_ADOPTION_HOLD_MS) {
+      const timer = setTimeout(() => {
+        // Re-check the CURRENT attempt at fire time; a newer sign-in replaces
+        // this bookkeeping and its own effect run handles it.
+        const startedAt = appSessionStore$.signInAdoption.startedAt.peek()
+        if (startedAt === null || startedAt !== adoptionStartedAt) return
+        if (appSessionStore$.signInAdoption.remountedFor.peek() !== null) return
+        appActions.remountAuthProvider()
+        telemetry.warn(
+          'auth:adoptionWatchdog',
+          'server-confirmed auth not observed after sign-in; remounting auth provider',
+          { elapsedMs: Date.now() - startedAt },
+        )
+      }, SIGN_IN_ADOPTION_HOLD_MS - elapsed)
+      return () => {
+        clearTimeout(timer)
+      }
+    }
+
+    appActions.remountAuthProvider()
+    telemetry.warn(
+      'auth:adoptionWatchdog',
+      'server-confirmed auth not observed after sign-in; remounting auth provider',
+      { elapsedMs: elapsed },
+    )
+  }, [adoptionStartedAt, isAuthenticated, isLoading])
 
   return null
 }
@@ -620,6 +697,7 @@ function AppContent() {
       <Theme name={themeName}>
         <YStack flex={1}>
           <TelemetryInitializer />
+          <SignInAdoptionWatchdog />
 
           {/* Force-update gate — shown when app version is below minimum required.
               Supports flexible (background download) on Android and immediate on iOS. */}
@@ -657,6 +735,11 @@ function AppContent() {
 // ---------------------------------------------------------------------------
 
 function RootLayout() {
+  // Bumped by SignInAdoptionWatchdog when a sign-in's fresh tokens stall before
+  // server confirmation. Remounting the auth provider re-runs the
+  // restore-from-storage launch path in place (the proven recovery).
+  const authEpoch = useValue(appSessionStore$.authEpoch)
+
   // Breadcrumb: app:init — fires once on mount
   useEffect(() => {
     telemetry.breadcrumb('app:init')
@@ -693,7 +776,7 @@ function RootLayout() {
 
   return (
     <GestureHandlerRootView style={{ flex: 1 }}>
-      <ConvexAuthProvider client={convex} storage={mmkvStorage}>
+      <ConvexAuthProvider key={authEpoch} client={convex} storage={mmkvStorage}>
         <SafeAreaProvider>
           <KeyboardProvider>
             <LayoutErrorBoundary>

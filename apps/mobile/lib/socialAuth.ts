@@ -1,4 +1,4 @@
-import { mmkvStorage } from '@bondfires/app'
+import { appActions, mmkvStorage } from '@bondfires/app'
 import type { useAuthActions } from '@convex-dev/auth/react'
 
 export const AUTH_CALLBACK = 'bondfires://auth-callback'
@@ -49,6 +49,10 @@ export function finishSocialSignIn(code: string, signIn: SignIn): Promise<string
     }
     const result = await signIn(pending.provider, { code })
     if (!result.signingIn) throw new Error('Unable to finish sign-in. Please try again.')
+    // Tokens are now in hand — arm the root-level adoption watchdog
+    // (SignInAdoptionWatchdog in apps/mobile/app/_layout.tsx) so a stalled token
+    // adoption recovers the same way a kill + relaunch would.
+    appActions.markSignInAdopting()
     if (pending.redirectTo) mmkvStorage.setItem(DESTINATION_KEY, pending.redirectTo)
     else clearRegistrationDestination()
     cancelSocialSignIn()
