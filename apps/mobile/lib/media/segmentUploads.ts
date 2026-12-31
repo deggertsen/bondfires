@@ -1,5 +1,6 @@
 import type { ConvexReactClient } from 'convex/react'
 import type { FunctionArgs, FunctionReturnType } from 'convex/server'
+import { Base64 } from 'convex/values'
 import * as FileSystem from 'expo-file-system/legacy'
 import { api } from '../../../../convex/_generated/api'
 import type { Id } from '../../../../convex/_generated/dataModel'
@@ -7,6 +8,11 @@ import { telemetry } from '../../../../packages/app/src/services/telemetry'
 import { parseError } from '../../../../packages/app/src/utils/errorUtils'
 import type { UploadFailureKind } from '../../../../packages/app/src/utils/uploadStatus'
 import { mediaClientEnabled } from '../../../../packages/media/src/environment'
+import {
+  InvalidSegmentDuration,
+  inspectInit,
+  inspectSegment,
+} from '../../../../packages/media/src/mp4'
 
 export type SegmentUploadClient = {
   begin: (
@@ -41,6 +47,10 @@ type Job = {
   recordingId?: Id<'segmentRecordings'>
   recordId?: string
   nextIndex: number
+  /** A finished capture inspected after a definitive PUT rejection. */
+  effectiveFinalCount?: number
+  /** Original local indices for real fragments following a discarded gap. */
+  tailSources?: number[]
   createdAt: number
   /** Durable so relaunching the app does not restart a failing begin loop. */
   beginRetry?: { attempts: number; notBefore: number }
@@ -184,6 +194,47 @@ async function readFinalCount(dir: string): Promise<number | undefined> {
   if (!Number.isSafeInteger(count) || count < 1) throw new UploadFailure('invalid_finish_marker')
   return count
 }
+const segmentName = (index: number) => `segment-${String(index).padStart(6, '0')}.m4s`
+
+async function readMedia(path: string) {
+  return Base64.toByteArray(await FileSystem.readAsStringAsync(path, { encoding: 'base64' }))
+}
+
+async function inspectRejectedTail(job: Job, dir: string, count?: number) {
+  if (job.nextIndex < 0 || job.effectiveFinalCount !== undefined) return
+  count ??= await readFinalCount(dir) // Capture may have stopped during the PUT.
+  if (count === undefined || job.nextIndex >= count) return
+  const tracks = inspectInit(await readMedia(`${dir}init.mp4`))
+  const junk: string[] = []
+  const sources: number[] = []
+  for (let index = job.nextIndex; index < count; index++) {
+    const path = dir + segmentName(index)
+    // A read failure is not evidence of an empty fragment. Leave the journal
+    // and all files untouched until we have inspected the entire tail.
+    const bytes = await readMedia(path)
+    let duration = 0
+    try {
+      duration = inspectSegment(bytes, tracks)
+    } catch (error) {
+      // The parser also throws for positive durations over its 15s limit.
+      if (error instanceof InvalidSegmentDuration) duration = error.duration
+    }
+    if (duration <= 0) junk.push(path)
+    else if (index === job.nextIndex) {
+      // The rejected fragment contains media. Retry unchanged, without rescanning.
+      job.effectiveFinalCount = count
+      await save(job)
+      return
+    } else sources.push(index)
+  }
+  const effectiveFinalCount = job.nextIndex + sources.length
+  if (!effectiveFinalCount) return // No playable prefix to finalize.
+  job.effectiveFinalCount = effectiveFinalCount
+  if (sources.length) job.tailSources = sources
+  // Commit the mapping first so a crash during deletion cannot strand a job.
+  await save(job)
+  for (const path of junk) await FileSystem.deleteAsync(path, { idempotent: true })
+}
 /** An empty preview journal is resumable; actual local media must upload, never be overwritten. */
 export async function hasSavedDraftCapture(userId: string, draftBondfireId: string) {
   if (!(await FileSystem.getInfoAsync(root)).exists) return false
@@ -197,7 +248,7 @@ export async function hasSavedDraftCapture(userId: string, draftBondfireId: stri
       await FileSystem.readAsStringAsync(`${root}${name}${committed.exists ? '' : '.tmp'}`),
     )
     if (job.userId !== userId || job.args.draftBondfireId !== draftBondfireId) continue
-    if (active.has(job.args.localId)) return true
+    if (active.has(job.args.localId) || job.tailSources) return true
     const dir = segmentDirectory(job.args.localId)
     if ((await FileSystem.getInfoAsync(`${dir}segment-000000.m4s`)).exists) return true
   }
@@ -267,7 +318,8 @@ export async function runSegmentUploads(
         if (!(await FileSystem.getInfoAsync(`${dir}init.mp4`)).exists) continue
         // An init alone contains no video. Don't consume a shared draft until
         // an actual fragment is durable; failed empty captures can be retried.
-        if (!(await FileSystem.getInfoAsync(`${dir}segment-000000.m4s`)).exists) continue
+        if (!job.tailSources && !(await FileSystem.getInfoAsync(`${dir}segment-000000.m4s`)).exists)
+          continue
         seen.add(job.args.localId)
         reportJob(
           job,
@@ -321,31 +373,30 @@ export async function runSegmentUploads(
           reportJob(job)
         }
         stage = 'finish'
-        const initialFinalCount = await readFinalCount(dir)
+        const initialFinalCount = job.effectiveFinalCount ?? (await readFinalCount(dir))
         let finalCount = initialFinalCount
-        if (finalCount !== undefined) {
+        // A shorter count may only be accepted once the real tail has uploaded.
+        if (finalCount !== undefined && job.nextIndex < finalCount && !job.tailSources?.length) {
           // Tell the server capture ended even if the tail is still uploading.
-          // Never remove local files until every PUT and finalization is acknowledged.
+          // Keep real media until every PUT and finalization is acknowledged.
           stage = 'finish'
           await bounded(client.finish({ recordingId: job.recordingId, segmentCount: finalCount }))
         }
-        stage = 'capability'
-        let grant = await bounded(
-          client.capability({
-            recordingId: job.recordingId,
-            operation: 'upload',
-          }),
-        )
+        // A trimmed upload may only need finish, even if its upload grant has expired.
+        let grant: FunctionReturnType<typeof api.segmentMedia.capability> | undefined
         // Sequential immutable uploads make every published playlist a contiguous prefix.
         let uploadedThisPass = 0
-        while (uploadOwner === userId && uploadedThisPass < 4) {
-          const filename =
-            job.nextIndex === -1
-              ? 'init.mp4'
-              : `segment-${String(job.nextIndex).padStart(6, '0')}.m4s`
-          const info = await FileSystem.getInfoAsync(`${dir}${filename}`)
+        while (
+          uploadOwner === userId &&
+          uploadedThisPass < 4 &&
+          (finalCount === undefined || job.nextIndex < finalCount)
+        ) {
+          const filename = job.nextIndex === -1 ? 'init.mp4' : segmentName(job.nextIndex)
+          const source = job.tailSources?.[0]
+          const path = dir + (source === undefined ? filename : segmentName(source))
+          const info = await FileSystem.getInfoAsync(path)
           if (!info.exists) break
-          if (grant.expiresAt < Date.now() + 60_000) {
+          if (!grant || grant.expiresAt < Date.now() + 60_000) {
             stage = 'capability'
             grant = await bounded(
               client.capability({
@@ -356,20 +407,23 @@ export async function runSegmentUploads(
           }
           if (uploadOwner !== userId) return 'started'
           stage = 'upload'
-          const task = FileSystem.createUploadTask(
-            `${grant.baseUrl}/${filename}`,
-            `${dir}${filename}`,
-            {
-              httpMethod: 'PUT',
-              uploadType: FileSystem.FileSystemUploadType.BINARY_CONTENT,
-              headers: { Authorization: `Bearer ${grant.token}`, 'Content-Type': 'video/mp4' },
-              sessionType: FileSystem.FileSystemSessionType.FOREGROUND,
-            },
-          )
+          const task = FileSystem.createUploadTask(`${grant.baseUrl}/${filename}`, path, {
+            httpMethod: 'PUT',
+            uploadType: FileSystem.FileSystemUploadType.BINARY_CONTENT,
+            headers: { Authorization: `Bearer ${grant.token}`, 'Content-Type': 'video/mp4' },
+            sessionType: FileSystem.FileSystemSessionType.FOREGROUND,
+          })
           const result = await bounded(task.uploadAsync(), 120_000, () => task.cancelAsync())
-          if (result?.status !== 204) throw new UploadFailure('http', result?.status)
+          if (result?.status !== 204) {
+            if (result?.status === 400 || result?.status === 401 || result?.status === 403) {
+              // Keep reporting the original HTTP error even if local inspection fails.
+              await inspectRejectedTail(job, dir, finalCount).catch(() => {})
+            }
+            throw new UploadFailure('http', result?.status)
+          }
           uploadedThisPass += 1
           job.nextIndex += 1
+          job.tailSources?.shift()
           await save(job)
           reportJob(job, false)
         }
@@ -384,11 +438,7 @@ export async function runSegmentUploads(
           finalCount === undefined &&
           !active.has(job.args.localId) &&
           job.nextIndex > 0 &&
-          !(
-            await FileSystem.getInfoAsync(
-              `${dir}segment-${String(job.nextIndex).padStart(6, '0')}.m4s`,
-            )
-          ).exists
+          !(await FileSystem.getInfoAsync(dir + segmentName(job.nextIndex))).exists
         ) {
           // After process death, only atomically committed fragments are recoverable.
           finalCount = job.nextIndex
