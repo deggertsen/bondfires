@@ -3,7 +3,10 @@ import { act, create } from 'react-test-renderer'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Id } from '../../../../convex/_generated/dataModel'
 import { ThreadBrowser } from '../../app/(main)/bondfire/_components/ThreadBrowser'
-import type { BondfireVideoItem } from '../../app/(main)/bondfire/_lib/bondfireDetailHelpers'
+import type {
+  BondfireVideoItem,
+  ThreadParticipant,
+} from '../../app/(main)/bondfire/_lib/bondfireDetailHelpers'
 import { getThreadCatchUp } from '../../app/(main)/bondfire/_lib/threadCatchUp'
 
 vi.mock('@bondfires/ui', () => ({
@@ -20,6 +23,10 @@ vi.mock('@bondfires/ui/icons', () => ({
   Flame: 'Flame',
   Share2: 'Share2',
 }))
+vi.mock('@bondfires/app', async () => {
+  const { observable } = await import('@legendapp/state')
+  return { appStore$: observable({ userId: undefined }) }
+})
 vi.mock('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ bottom: 0 }) }))
 vi.mock('tamagui', async () => {
   const { createElement } = await import('react')
@@ -77,6 +84,19 @@ function Harness({
   catchUp = arrival,
   hasOlder = false,
   loadingOlder = false,
+  videoItemsOverride,
+  canRespondOverride = false,
+  canShareOverride = false,
+  participants: participantsOverride,
+}: {
+  currentVideoIndex?: number
+  catchUp?: ReturnType<typeof getThreadCatchUp>
+  hasOlder?: boolean
+  loadingOlder?: boolean
+  videoItemsOverride?: BondfireVideoItem[]
+  canRespondOverride?: boolean
+  canShareOverride?: boolean
+  participants?: ThreadParticipant[]
 }) {
   const [pending, setPending] = useState(true)
   return createElement(ThreadBrowser, {
@@ -84,7 +104,7 @@ function Harness({
     hasOlderResponses: hasOlder,
     loadingOlderResponses: loadingOlder,
     onLoadOlderResponses: loadOlder,
-    videoItems: videos,
+    videoItems: videoItemsOverride ?? videos,
     currentVideoIndex,
     catchUp,
     catchUpAutoOpenPending: pending,
@@ -92,14 +112,132 @@ function Harness({
       acknowledged()
       setPending(false)
     },
+    participants: participantsOverride,
     processingCount: 0,
-    canRespond: false,
-    canShare: false,
+    canRespond: canRespondOverride,
+    canShare: canShareOverride,
     onSelectVideo: selectVideo,
     onRespond: vi.fn(),
     onShare: vi.fn(),
   })
 }
+
+async function signIn(viewer: Id<'users'>) {
+  const { appStore$ } = await import('@bondfires/app')
+  appStore$.userId.set(viewer)
+}
+
+describe('thread browser turn label', () => {
+  let renderer: ReturnType<typeof create>
+  const scrollToOffset = vi.fn()
+  const text = (value: string) =>
+    renderer.root
+      .findAllByType('Text')
+      .find((node: { props: { children: unknown } }) => node.props.children === value)
+
+  const otherLast = videos.map((video, index) => ({
+    ...video,
+    videoOwnerId: (index === videos.length - 1 ? 'other' : 'owner') as Id<'users'>,
+  }))
+  const viewerLast = otherLast.slice(0, -1).concat({
+    ...otherLast[otherLast.length - 1],
+    videoOwnerId: 'viewer' as Id<'users'>,
+  })
+  const participants = (ids: string[]) =>
+    ids.map(
+      (id) =>
+        ({
+          user: { _id: id, displayName: id === 'other' ? 'Other Person' : undefined },
+          latestAt: 1,
+          videoCount: 1,
+          isPinned: false,
+        }) as unknown as ThreadParticipant,
+    )
+
+  beforeEach(async () => {
+    vi.useFakeTimers()
+    ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+    await signIn('viewer' as Id<'users'>)
+    await act(async () => {
+      renderer = create(createElement(Harness), {
+        createNodeMock: () => ({ scrollToOffset }),
+      })
+    })
+  })
+  afterEach(async () => {
+    await act(async () => renderer.unmount())
+    await signIn(undefined as unknown as Id<'users'>)
+    vi.useRealTimers()
+  })
+
+  it('asks the viewer when the other person spoke last', async () => {
+    await act(async () =>
+      renderer.update(
+        createElement(Harness, {
+          videoItemsOverride: otherLast,
+          canRespondOverride: true,
+          participants: participants(['owner', 'other', 'viewer']),
+        }),
+      ),
+    )
+    expect(text('Your turn')).toBeDefined()
+  })
+
+  it('names the turn only for a one-to-one thread the viewer spoke last', async () => {
+    await act(async () =>
+      renderer.update(
+        createElement(Harness, {
+          videoItemsOverride: viewerLast,
+          canRespondOverride: true,
+          participants: participants(['owner', 'other', 'viewer']),
+        }),
+      ),
+    )
+    expect(text("Other's turn")).toBeUndefined()
+    await act(async () =>
+      renderer.update(
+        createElement(Harness, {
+          videoItemsOverride: viewerLast,
+          canRespondOverride: true,
+          participants: participants(['other', 'viewer']),
+        }),
+      ),
+    )
+    expect(text("Other's turn")).toBeDefined()
+  })
+
+  it('stays plain when the viewer cannot respond and no one is waiting on them', async () => {
+    await act(async () =>
+      renderer.update(
+        createElement(Harness, {
+          videoItemsOverride: otherLast,
+          canRespondOverride: false,
+          canShareOverride: true,
+          participants: participants(['owner', 'other', 'viewer']),
+        }),
+      ),
+    )
+    expect(text('Your turn')).toBeUndefined()
+    expect(text("Other's turn")).toBeUndefined()
+  })
+
+  it('shows a plain bar without a signed-in viewer', async () => {
+    await act(async () => renderer.unmount())
+    await signIn(undefined as unknown as Id<'users'>)
+    await act(async () => {
+      renderer = create(
+        createElement(Harness, {
+          videoItemsOverride: otherLast,
+          canRespondOverride: true,
+          participants: participants(['owner', 'other', 'viewer']),
+        }),
+        { createNodeMock: () => ({ scrollToOffset }) },
+      )
+    })
+    expect(text('Your turn')).toBeUndefined()
+    expect(text("Other's turn")).toBeUndefined()
+  })
+})
 
 describe('ThreadBrowser catch-up interactions', () => {
   let renderer: ReturnType<typeof create>

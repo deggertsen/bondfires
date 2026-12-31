@@ -1,3 +1,4 @@
+import { appStore$ } from '@bondfires/app'
 import { Button, ReactionChip, Text, UserAvatar } from '@bondfires/ui'
 import { Bell, Check, ChevronDown, ChevronUp, Flame, Share2 } from '@bondfires/ui/icons'
 import { useObservable, useValue } from '@legendapp/state/react'
@@ -131,6 +132,7 @@ function ThreadBrowserRow({
   item,
   isPlaying,
   isLinked,
+  isOwnVideo,
   photoUrl,
   rowHeight,
   onPress,
@@ -138,6 +140,7 @@ function ThreadBrowserRow({
   item: BondfireVideoItem
   isPlaying: boolean
   isLinked: boolean
+  isOwnVideo: boolean
   photoUrl?: string
   rowHeight: number
   onPress: () => void
@@ -152,6 +155,9 @@ function ThreadBrowserRow({
         height={rowHeight}
         paddingHorizontal={8}
         borderRadius={12}
+        // The viewer's own videos sit on the right edge, everyone else's on
+        // the left, so a scroll down reads as a conversation turn.
+        flexDirection={isOwnVideo ? 'row-reverse' : 'row'}
         // Border on every row, transparent unless playing, so highlighting a
         // row cannot change its height and the scroll math stays exact.
         borderWidth={1}
@@ -367,6 +373,7 @@ export function ThreadBrowser({
   const state$ = useObservable({ open: false, earlierExpanded: false })
   const open = useValue(state$.open)
   const earlierExpandedByUser = useValue(state$.earlierExpanded)
+  const currentUserId = useValue(appStore$.userId)
   const listRef = useRef<FlatList<ThreadBrowserEntry>>(null)
   const pendingListOffsetRef = useRef<number | null>(null)
   const olderLoadPlayingKeyRef = useRef<string | null>(null)
@@ -492,6 +499,26 @@ export function ThreadBrowser({
 
   const currentItem = videoItems[currentVideoIndex]
   const totalVideos = videoItems.length
+
+  // One invitation label beside Reply, from the thread order: the last video
+  // names the turn. They spoke last → "Your turn" (highlighted, the ask is
+  // on the viewer); the viewer spoke last → named turn only in a one-to-one
+  // thread, where "who" is unambiguous. No data → no label, bar stays plain.
+  const lastVideo = videoItems.at(-1)
+  const isMyVideoLast = lastVideo !== undefined && lastVideo.videoOwnerId === currentUserId
+  const myTurn = lastVideo !== undefined && currentUserId !== undefined && !isMyVideoLast
+  const other =
+    isMyVideoLast && lastVideo !== undefined && currentUserId !== undefined
+      ? participants?.find((p) => p.user._id !== currentUserId)
+      : undefined
+  const otherName = other?.user.displayName?.trim() || other?.user.name?.trim()
+  const turnLabel = isMyVideoLast
+    ? otherName
+      ? `${firstName(otherName)}'s turn`
+      : undefined
+    : myTurn
+      ? 'Your turn'
+      : undefined
   const unwatchedCount = videoItems.filter((item) => !item.watchedByViewer).length
   // What the collapsed bar flags: unwatched videos other than the one playing.
   const otherUnwatchedCount = videoItems.filter(
@@ -688,6 +715,7 @@ export function ThreadBrowser({
                       item={item}
                       isPlaying={entry.index === currentVideoIndex}
                       isLinked={!item.isMainVideo && item.key === linkedVideoKey}
+                      isOwnVideo={item.videoOwnerId === currentUserId}
                       photoUrl={photoByUserId.get(item.videoOwnerId)}
                       rowHeight={rowHeight}
                       onPress={() => onSelectVideo(entry.index)}
@@ -702,21 +730,36 @@ export function ThreadBrowser({
           {canRespond || canShare ? (
             <XStack
               gap={10}
+              alignItems="center"
               paddingHorizontal={14}
               paddingTop={8}
               paddingBottom={20 + insets.bottom}
             >
+              {/* Share sits left of Reply now, matching the conversation
+                  mockup; the turn label takes the remaining space to its
+                  left so the primary action stays anchored on the right. */}
+              {canRespond && turnLabel ? (
+                <Text
+                  flexShrink={1}
+                  fontSize={12}
+                  fontWeight="700"
+                  color={myTurn ? 'secondary' : 'placeholderColor'}
+                  numberOfLines={1}
+                >
+                  {turnLabel}
+                </Text>
+              ) : null}
+              {canShare ? (
+                <Button variant="outline" size="lg" onPress={onShare} accessibilityLabel="Share">
+                  <Share2 size={18} color={'color'} />
+                </Button>
+              ) : null}
               {canRespond ? (
                 <Button variant="primary" size="lg" flex={1} onPress={onRespond}>
                   <Flame size={18} color={'color'} />
                   <Text color={'color'} fontWeight="700">
-                    Respond
+                    Reply
                   </Text>
-                </Button>
-              ) : null}
-              {canShare ? (
-                <Button variant="outline" size="lg" onPress={onShare}>
-                  <Share2 size={18} color={'color'} />
                 </Button>
               ) : null}
             </XStack>
