@@ -1,9 +1,12 @@
+import { readFileSync } from 'node:fs'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Id } from '../../../convex/_generated/dataModel'
 import type { SegmentUploadClient } from '../lib/media/segmentUploads'
 
 const state = vi.hoisted(() => ({
   files: new Map<string, string>(),
+  reads: [] as string[],
+  destinations: [] as string[],
   failSegment: false,
   failureStatus: 503 as number | undefined,
   hangSegment: false,
@@ -38,18 +41,24 @@ vi.mock('expo-file-system/legacy', () => ({
       .map((k) => k.slice(path.length))
       .filter((k) => !k.includes('/')),
   ),
-  readAsStringAsync: vi.fn(async (path: string) => {
+  readAsStringAsync: vi.fn(async (path: string, options?: { encoding: string }) => {
+    state.reads.push(path)
+    if (path.endsWith('.mp4') || path.endsWith('.m4s')) {
+      if (options?.encoding !== 'base64') throw new Error('Expected a base64 read')
+    }
     const text = state.files.get(path)
     if (text === undefined) throw new Error('Missing file')
     return text
   }),
   deleteAsync: vi.fn(async (path: string) => {
     for (const key of state.files.keys())
-      if (key === path || key.startsWith(path + '/')) state.files.delete(key)
+      if (key === path || key.startsWith(path.endsWith('/') ? path : `${path}/`))
+        state.files.delete(key)
   }),
-  createUploadTask: vi.fn((_url: string, path: string) => ({
+  createUploadTask: vi.fn((url: string, path: string) => ({
     cancelAsync: state.cancel,
     uploadAsync: async () => {
+      state.destinations.push(url.split('/').pop() ?? '')
       state.uploaded.push(path.split('/').pop() ?? '')
       await state.onUpload(path)
       if (state.hangSegment && path.endsWith('.m4s')) return new Promise(() => {})
@@ -79,6 +88,8 @@ function client() {
 beforeEach(() => {
   vi.resetModules()
   state.files.clear()
+  state.reads = []
+  state.destinations = []
   state.uploaded = []
   state.failSegment = false
   state.failureStatus = 503
@@ -361,6 +372,139 @@ function seedCapture(count = 1) {
     state.files.set(dir + `segment-${String(i).padStart(6, '0')}.m4s`, 'media')
   state.files.set(dir + 'finished.json', JSON.stringify({ segmentCount: count }))
 }
+
+describe('rejected finished tails', () => {
+  const journal = `${root}${id}.json`
+  const fixture = (name: string) =>
+    readFileSync(
+      new URL(`../../../convex/test/fixtures/segmented-video/${name}`, import.meta.url),
+      'base64',
+    )
+  const real = fixture('segment-000000.m4s')
+  const empty = Buffer.from('000000086d6f6f66000000086d646174', 'hex').toString('base64') // empty moof + mdat
+  const segment = (index: number) => `${dir}segment-${String(index).padStart(6, '0')}.m4s`
+  const saved = () => JSON.parse(state.files.get(journal) ?? '{}')
+
+  async function rejectedTail(tail: string[], status = 403) {
+    const queue = await import('../lib/media/segmentUploads')
+    queue.setSegmentUploadOwner('owner')
+    const convex = client()
+    state.files.set(root, 'directory')
+    state.files.set(
+      journal,
+      JSON.stringify({
+        userId: 'owner',
+        args: { localId: id, isResponse: true, bondfireId: 'parent' },
+        recordingId: 'recording1',
+        nextIndex: 75,
+        createdAt: Date.now(),
+      }),
+    )
+    seedCapture(75 + tail.length)
+    state.files.set(`${dir}init.mp4`, fixture('init.mp4'))
+    for (const [index, bytes] of tail.entries()) state.files.set(segment(75 + index), bytes)
+    state.failSegment = true
+    state.failureStatus = status
+    return { convex, run: () => queue.runSegmentUploads(convex, 'owner') }
+  }
+
+  it('drops 78 empty or malformed fragments after a 403 and finishes at 75 on restart', async () => {
+    const tail = Array.from({ length: 78 }, (_, i) => (i % 2 ? 'AAAA' : empty))
+    const { convex, run } = await rejectedTail(tail)
+    await run()
+    expect(convex.finish).toHaveBeenCalledExactlyOnceWith({
+      recordingId: 'recording1',
+      segmentCount: 153,
+    })
+    expect(state.warn).toHaveBeenCalledWith(
+      'segment:upload:paused',
+      expect.any(String),
+      expect.objectContaining({ nextIndex: 75, status: 403, reason: 'http' }),
+    )
+    expect(saved()).toMatchObject({ nextIndex: 75, effectiveFinalCount: 75 })
+    expect(state.files.has(segment(74))).toBe(true)
+    for (let i = 75; i < 153; i++) expect(state.files.has(segment(i))).toBe(false)
+    expect(state.reads).toEqual([
+      journal,
+      `${dir}finished.json`,
+      `${dir}init.mp4`,
+      ...tail.map((_, i) => segment(75 + i)),
+    ])
+
+    vi.resetModules()
+    const queue = await import('../lib/media/segmentUploads')
+    queue.setSegmentUploadOwner('owner')
+    convex.finish.mockClear()
+    state.reads = []
+    await queue.runSegmentUploads(convex, 'owner')
+    expect(convex.finish).toHaveBeenCalledExactlyOnceWith({
+      recordingId: 'recording1',
+      segmentCount: 75,
+    })
+    expect(convex.capability).toHaveBeenCalledOnce()
+    expect(state.reads).toEqual([journal])
+    expect(state.uploaded).toEqual(['segment-000075.m4s'])
+    expect(state.files.has(journal)).toBe(false)
+    expect(state.files.has(segment(74))).toBe(false)
+  })
+
+  it('does not inspect media or change finish arguments on successful uploads', async () => {
+    const { convex, run } = await rejectedTail([real])
+    state.failSegment = false
+    await run()
+    expect(state.reads).toEqual([journal, `${dir}finished.json`])
+    expect(convex.finish.mock.calls.map(([args]) => args.segmentCount)).toEqual([76, 76])
+    expect(state.files.has(journal)).toBe(false)
+  })
+
+  it('preserves the entire tail and retries unchanged when the rejected fragment is real', async () => {
+    const { convex, run } = await rejectedTail([real, empty], 401)
+    await run()
+    await run()
+    expect(state.reads.filter((path) => path.endsWith('.m4s'))).toEqual([segment(75)])
+    expect(state.files.get(segment(75))).toBe(real)
+    expect(state.files.get(segment(76))).toBe(empty)
+    expect(state.uploaded).toEqual(['segment-000075.m4s', 'segment-000075.m4s'])
+    expect(convex.finish.mock.calls.map(([args]) => args.segmentCount)).toEqual([77, 77])
+  })
+
+  it('uploads real files across gaps in order before finishing with the reduced count', async () => {
+    const { convex, run } = await rejectedTail([empty, real, empty, real], 400)
+    await run()
+    expect(saved().effectiveFinalCount).toBe(77)
+    expect(state.files.has(segment(75))).toBe(false)
+    expect(state.files.has(segment(77))).toBe(false)
+    await run()
+    expect(state.reads.filter((path) => path.endsWith('.mp4'))).toHaveLength(1)
+    state.failSegment = false
+    await run()
+    expect(state.uploaded.slice(-2)).toEqual(['segment-000076.m4s', 'segment-000078.m4s'])
+    expect(state.destinations.slice(-2)).toEqual(['segment-000075.m4s', 'segment-000076.m4s'])
+    expect(convex.finish.mock.calls.map(([args]) => args.segmentCount)).toEqual([79, 77])
+    expect(state.files.has(journal)).toBe(false)
+  })
+
+  it('leaves all files untouched if a remaining file cannot be read', async () => {
+    const { run } = await rejectedTail([empty, real])
+    state.files.delete(segment(76))
+    await run()
+    expect(saved().effectiveFinalCount).toBeUndefined()
+    expect(state.files.get(segment(75))).toBe(empty)
+    expect(state.warn).toHaveBeenCalledWith(
+      'segment:upload:paused',
+      expect.any(String),
+      expect.objectContaining({ status: 403, reason: 'http' }),
+    )
+  })
+
+  it.each([408, 409, 429, 503])('skips inspection for HTTP %s', async (status) => {
+    const { run } = await rejectedTail([empty], status)
+    await run()
+    expect(state.reads).toEqual([journal, `${dir}finished.json`])
+    expect(saved().effectiveFinalCount).toBeUndefined()
+    expect(state.files.get(segment(75))).toBe(empty)
+  })
+})
 
 it('finishes in the current pass when capture stops during the last upload', async () => {
   const queue = await import('../lib/media/segmentUploads')

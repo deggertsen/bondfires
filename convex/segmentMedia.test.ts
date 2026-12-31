@@ -133,6 +133,32 @@ describe('begin failure diagnostics', () => {
   })
 })
 describe('internal recording lifecycle', () => {
+  it('finalizes a capped upload and queues transcription once after trimming its empty tail', async () => {
+    const { t, owner, record, receipt } = await setup()
+    const finish = (segmentCount: number) =>
+      owner.mutation(api.segmentMedia.finish, { recordingId: record.recordingId, segmentCount })
+    await receipt(-1, 0)
+    await receipt(0)
+    await receipt(1)
+    expect(await finish(6)).toEqual({ complete: false })
+    await expect(finish(2)).rejects.toThrow('Invalid final segment count')
+    await receipt(2, 2.408)
+    expect(await finish(3)).toEqual({ complete: true })
+    expect(await finish(3)).toEqual({ complete: true })
+    expect(await t.run((ctx) => ctx.db.get(record.recordId))).toMatchObject({
+      recordingStopped: true,
+      videoStatus: 'ready',
+      durationMs: 10408,
+    })
+    expect(await t.run((ctx) => ctx.db.get(record.recordingId))).toMatchObject({
+      finalCount: 3,
+      status: 'ready',
+    })
+    expect(await t.run((ctx) => ctx.db.query('segmentTranscriptionJobs').collect())).toMatchObject([
+      { recordingId: record.recordingId },
+    ])
+  })
+
   it('exposes growing duration only to authorized recording viewers', async () => {
     const { t, fixture, record, receipt } = await setup(60000)
     const args = { recordingId: record.recordingId }

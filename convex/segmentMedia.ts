@@ -21,7 +21,7 @@ import {
 import { auth } from './auth'
 import { getEntitlementSubscriptionTier, getTierMaxVideoDurationMs } from './entitlements'
 import { throwUserError } from './errors'
-import { recordingMaxDurationSeconds } from './lib/recordingLimits'
+import { isValidFinalCount, recordingMaxDurationSeconds } from './lib/recordingLimits'
 import { readTranscriptBody } from './lib/transcriptBody'
 import { getSegmentVideoStatus, isPlayableVideoRecord } from './lib/videoLifecycle'
 import { countResponse, uncountResponse } from './responseCounts'
@@ -391,13 +391,7 @@ export const finish = mutation({
     const recording = await ctx.db.get(args.recordingId)
     if (!recording || recording.userId !== userId) throw new Error('Forbidden')
     await linkedAccess(ctx, recording, userId)
-    if (
-      !Number.isInteger(args.segmentCount) ||
-      args.segmentCount < 1 ||
-      args.segmentCount > MAX_SEGMENTS ||
-      args.segmentCount < recording.segmentCount ||
-      (recording.finalCount !== undefined && recording.finalCount !== args.segmentCount)
-    )
+    if (!isValidFinalCount(recording, args.segmentCount))
       throw new Error('Invalid final segment count')
     if (recording.finalCount !== args.segmentCount) {
       await ctx.db.patch(recording._id, { finalCount: args.segmentCount, updatedAt: Date.now() })
