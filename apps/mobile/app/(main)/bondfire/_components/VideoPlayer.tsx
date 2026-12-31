@@ -51,7 +51,13 @@ import {
   createWatchPlaybackRate,
   LIVE_EDGE_BUFFER_HOLD_MS,
 } from '../_lib/liveEdgePlayback'
-import { liveWatchLabel, playbackClock } from '../_lib/liveWatch'
+import {
+  type LiveHandoff,
+  liveWatchLabel,
+  playbackClock,
+  playbackSeekTarget,
+  playbackTimeline,
+} from '../_lib/liveWatch'
 import { createPictureInPicturePlayback } from '../_lib/pictureInPicturePlayback'
 import { buildReactionHeatmap } from '../_lib/reactionHeatmap'
 import { usePlaybackQuality } from '../_lib/usePlaybackQuality'
@@ -116,7 +122,7 @@ function getFirstReactionAfter<T extends { timestampMs: number }>(
 export interface VideoPlayerHandle {
   choosePlaybackSpeed: (rate: number) => void
   releaseSourceForRecorder: () => Promise<void>
-  /** The player has a duration, so a scrub can seek. */
+  /** The player has a seekable timeline. */
   canScrub: () => boolean
   isScrubbing: () => boolean
   /** Fractions are 0–1 along the displayed timeline. Null when nothing was seeked. */
@@ -146,6 +152,7 @@ export interface VideoPlayerProps {
   bondfireTitle?: string
   isMainVideo: boolean
   responseIndex?: number
+  liveHandoff?: LiveHandoff
   isLive?: boolean
   isSegmented?: boolean
   segmentRecordingId?: Id<'segmentRecordings'>
@@ -177,7 +184,7 @@ export function VideoPlayer({
   campName,
   bondfireTitle,
   isMainVideo,
-  responseIndex,
+  liveHandoff,
   isLive = false,
   isSegmented = false,
   segmentRecordingId,
@@ -792,12 +799,19 @@ export function VideoPlayer({
       duration: number
       force?: boolean
     }) => {
-      const clock = playbackClock(
-        currentTime,
-        duration,
-        withCurrentPlayer((currentPlayer) => currentPlayer.bufferedPosition) ?? 0,
-        serverDurationRef.current,
+      const clock = withCurrentPlayer((currentPlayer) =>
+        playbackClock(
+          currentTime,
+          duration,
+          currentPlayer.bufferedPosition,
+          serverDurationRef.current,
+          isLive ? { offset: currentPlayer.currentOffsetFromLive } : undefined,
+        ),
       )
+      if (!clock) return
+      // Only playback ticks count as watching. A live head is not a duration,
+      // and ready/receipt updates (including a restore) are not playback.
+      const trackWatch = !isLive && !force && Number.isFinite(duration) && duration > 0
       const currentProgress = clock.progress
       const positionMs = clock.elapsedMs
       const durationMs = clock.totalMs
@@ -812,10 +826,10 @@ export function VideoPlayer({
         state$.duration.set(durationMs)
         state$.elapsedMs.set(positionMs)
         state$.progress.set(currentProgress)
-        onProgress(currentProgress, positionMs, durationMs)
+        if (trackWatch) onProgress(currentProgress, positionMs, durationMs)
       }
 
-      if (!isLive && duration > 0 && currentTime >= duration - 0.1) {
+      if (trackWatch && currentTime >= duration - 0.1) {
         onComplete(positionMs, durationMs)
       }
     },
@@ -969,6 +983,27 @@ export function VideoPlayer({
   useEffect(() => {
     if (!player) return
 
+    const restoreLivePosition = () => {
+      if (
+        isLive ||
+        !liveHandoff ||
+        !currentSource ||
+        !ownsPlaybackSession ||
+        isScrubbingRef.current
+      )
+        return false
+      return withCurrentPlayer((current) => {
+        if (current.status !== 'readyToPlay') return false
+        const position = liveHandoff.takeForVod(current.duration)
+        if (position === null) return false
+        current.currentTime = position
+        syncLocalReactionPlaybackAfterSeek(position * 1000)
+        syncCaptionText(position * 1000)
+        updatePlaybackProgress({ currentTime: position, duration: current.duration, force: true })
+        return true
+      })
+    }
+
     const statusSubscription = player.addListener('statusChange', (status) => {
       if (!withCurrentPlayer(() => true)) return
 
@@ -1037,12 +1072,8 @@ export function VideoPlayer({
       }
 
       if (status.status === 'readyToPlay') {
-        if (
-          ownsPlaybackSession &&
-          !isScrubbingRef.current &&
-          player.currentTime !== undefined &&
-          player.duration
-        ) {
+        if (restoreLivePosition()) return
+        if (ownsPlaybackSession && !isScrubbingRef.current && Number.isFinite(player.currentTime)) {
           updatePlaybackProgress({
             currentTime: player.currentTime,
             duration: player.duration,
@@ -1099,6 +1130,10 @@ export function VideoPlayer({
         return
       }
 
+      // Metadata can lag readyToPlay. Ignore the pre-seek tick if it
+      // supplied the first usable VOD duration.
+      if (restoreLivePosition()) return
+      if (isLive) liveHandoff?.remember(currentTime)
       const madeProgress = liveEdgePlayback.onTimeUpdate(currentTime)
       if (madeProgress && !state$.hasError.peek()) state$.isLoading.set(false)
       recordPlaybackStart()
@@ -1107,6 +1142,8 @@ export function VideoPlayer({
       syncCaptionText(currentTime * 1000)
     })
 
+    // The native source may have become ready before listener attachment.
+    restoreLivePosition()
     return () => {
       statusSubscription.remove()
       endSubscription.remove()
@@ -1120,6 +1157,8 @@ export function VideoPlayer({
     state$,
     ownsPlaybackSession,
     processTimedPlaybackUpdate,
+    liveHandoff,
+    syncLocalReactionPlaybackAfterSeek,
     syncCaptionText,
     updatePlaybackProgress,
     currentSource,
@@ -1132,7 +1171,7 @@ export function VideoPlayer({
 
   // A receipt can advance the total while native playback is stalled.
   useEffect(() => {
-    if (!ownsPlaybackSession || serverDuration === undefined) return
+    if (!ownsPlaybackSession || serverDuration === undefined || isScrubbingRef.current) return
     withCurrentPlayer((currentPlayer) =>
       updatePlaybackProgress({
         currentTime: currentPlayer.currentTime,
@@ -1394,67 +1433,63 @@ export function VideoPlayer({
     [state$],
   )
 
-  // Scrub seeks update the bar's clock but never call onProgress: watch
-  // milestones must come from real playback, not a drag past 90%.
-  const seekToProgressFraction = useCallback(
-    (fraction: number, shouldSeek = true) => {
-      const videoDuration = withCurrentPlayer((currentPlayer) => currentPlayer.duration)
-      if (videoDuration === undefined || !Number.isFinite(videoDuration) || videoDuration <= 0)
-        return
+  const readSeekTimeline = useCallback(() => {
+    if (!currentUrl) return null
+    return withCurrentPlayer((current) => {
+      if (current.status !== 'readyToPlay' || !Number.isFinite(current.currentTime)) return null
+      const timeline = playbackTimeline(
+        current.currentTime,
+        current.duration,
+        current.bufferedPosition,
+        serverDurationRef.current,
+        isLive ? { offset: current.currentOffsetFromLive } : undefined,
+      )
+      return timeline.seekEnd > 0 ? timeline : null
+    })
+  }, [currentUrl, isLive, withCurrentPlayer])
+
+  // Freeze the displayed head during a drag. A rewind can temporarily shrink
+  // the native buffer, but the same finger position must map to the same time.
+  const scrubTimelineRef = useRef<ReturnType<typeof playbackTimeline> | null>(null)
+  const seek = useCallback(
+    (target: { fraction: number } | { positionMs: number }, shouldSeek = true) => {
+      const timeline = scrubTimelineRef.current ?? readSeekTimeline()
+      if (!timeline) return
+      const seekTime = playbackSeekTarget(timeline, target)
+      if (seekTime === null) return
 
       pictureInPicturePlayback.cancel()
-      const seekProgress = Math.max(0, Math.min(1, fraction))
-      // Receipts can extend the displayed total ahead of native metadata.
-      // Map the touch to that same clock, then cap to the native seek range.
-      const displayedDuration = Math.max(videoDuration, state$.duration.peek() / 1000)
-      const seekTime = Math.min(videoDuration, seekProgress * displayedDuration)
+      let wasPlaying = false
       if (shouldSeek) {
-        const didSeek = withCurrentPlayer((currentPlayer) => {
-          currentPlayer.currentTime = seekTime
+        const didSeek = withCurrentPlayer((current) => {
+          if (
+            !currentUrl ||
+            current.status !== 'readyToPlay' ||
+            !Number.isFinite(current.currentTime)
+          )
+            return false
+          wasPlaying = current.playing
+          current.currentTime = seekTime
+          if (isLive) liveHandoff?.remember(seekTime)
           return true
         })
         if (!didSeek) return
         syncLocalReactionPlaybackAfterSeek(seekTime * 1000)
         syncCaptionText(seekTime * 1000)
       }
-      state$.duration.set(displayedDuration * 1000)
+      state$.duration.set(timeline.total * 1000)
       state$.elapsedMs.set(seekTime * 1000)
-      state$.progress.set(seekTime / displayedDuration)
+      state$.progress.set(seekTime / timeline.total)
       state$.hasEnded.set(false)
-      state$.userInitiatedPlay.set(true)
+      if ('fraction' in target) state$.userInitiatedPlay.set(true)
+      else if (!wasPlaying) togglePlayPause()
     },
     [
+      currentUrl,
+      isLive,
+      liveHandoff,
       pictureInPicturePlayback,
-      state$,
-      syncCaptionText,
-      syncLocalReactionPlaybackAfterSeek,
-      withCurrentPlayer,
-    ],
-  )
-
-  // Heatmap marker tap: jump to just before the reactions and keep watching.
-  const seekToPlaybackMs = useCallback(
-    (positionMs: number) => {
-      const videoDuration = withCurrentPlayer((currentPlayer) => currentPlayer.duration)
-      if (videoDuration === undefined || !Number.isFinite(videoDuration) || videoDuration <= 0)
-        return
-
-      pictureInPicturePlayback.cancel()
-      const seekTime = Math.min(videoDuration, Math.max(0, positionMs / 1000))
-      const wasPlaying = withCurrentPlayer((currentPlayer) => {
-        currentPlayer.currentTime = seekTime
-        return currentPlayer.playing
-      })
-      if (wasPlaying === undefined) return
-      syncLocalReactionPlaybackAfterSeek(seekTime * 1000)
-      syncCaptionText(seekTime * 1000)
-      state$.elapsedMs.set(seekTime * 1000)
-      state$.progress.set(seekTime / videoDuration)
-      state$.hasEnded.set(false)
-      if (!wasPlaying) togglePlayPause()
-    },
-    [
-      pictureInPicturePlayback,
+      readSeekTimeline,
       state$,
       syncCaptionText,
       syncLocalReactionPlaybackAfterSeek,
@@ -1463,12 +1498,9 @@ export function VideoPlayer({
     ],
   )
 
-  const canSeekProgress = Number.isFinite(player?.duration) && (player?.duration ?? 0) > 0
-  const canSeekProgressRef = useRef(canSeekProgress)
-  const seekToProgressFractionRef = useRef(seekToProgressFraction)
-
-  canSeekProgressRef.current = canSeekProgress
-  seekToProgressFractionRef.current = seekToProgressFraction
+  const seekToPlaybackMs = useCallback((positionMs: number) => seek({ positionMs }), [seek])
+  const seekToProgressFractionRef = useRef(seek)
+  seekToProgressFractionRef.current = seek
 
   const getScrubSnapshot = useCallback(
     (): ScrubSnapshot => ({
@@ -1491,12 +1523,12 @@ export function VideoPlayer({
   const applyScrubSeek = useCallback((fraction: number) => {
     pendingScrubSeekRef.current.lastSeekAt = Date.now()
     pendingScrubSeekRef.current.fraction = null
-    seekToProgressFractionRef.current(fraction, true)
+    seekToProgressFractionRef.current({ fraction }, true)
   }, [])
 
   const scheduleScrubSeek = useCallback(
     (fraction: number) => {
-      seekToProgressFractionRef.current(fraction, false)
+      seekToProgressFractionRef.current({ fraction }, false)
 
       const pending = pendingScrubSeekRef.current
       pending.fraction = fraction
@@ -1528,7 +1560,9 @@ export function VideoPlayer({
 
   const beginScrub = useCallback(
     (fraction: number) => {
-      if (!canSeekProgressRef.current) return null
+      const timeline = readSeekTimeline()
+      if (!timeline || !Number.isFinite(fraction)) return null
+      scrubTimelineRef.current = timeline
       liveEdgePlaybackRef.current.cancel(true)
       isScrubbingRef.current = true
       onScrubbingChangeRef.current?.(true)
@@ -1536,7 +1570,7 @@ export function VideoPlayer({
       applyScrubSeek(fraction)
       return getScrubSnapshot()
     },
-    [applyScrubSeek, clearPendingScrubSeek, getScrubSnapshot],
+    [applyScrubSeek, clearPendingScrubSeek, getScrubSnapshot, readSeekTimeline],
   )
 
   const scrubTo = useCallback(
@@ -1558,22 +1592,21 @@ export function VideoPlayer({
       if (fraction !== null) {
         applyScrubSeek(fraction)
       }
+      scrubTimelineRef.current = null
+      liveEdgePlaybackRef.current.resetProgress()
       return getScrubSnapshot()
     },
     [applyScrubSeek, clearPendingScrubSeek, getScrubSnapshot],
   )
 
-  // The bar lives on the screen, so a drag can outlive this page's turn.
-  useEffect(() => {
-    if (!isActive) endScrub(null)
-  }, [endScrub, isActive])
-
-  useEffect(() => {
+  // A drag can outlive its page or native player. Cancel the queued seek
+  // before it can run against a replacement source.
+  useLayoutEffect(() => {
+    if (!isActive || !player) return
     return () => {
-      clearPendingScrubSeek()
-      onScrubbingChangeRef.current?.(false)
+      endScrub(null)
     }
-  }, [clearPendingScrubSeek])
+  }, [endScrub, isActive, player])
 
   // Publish this page's clock and heatmap to the screen-level scrub bar while
   // it is the active page. Mirrors state$, so playback, scrubs, heatmap seeks
@@ -1582,10 +1615,26 @@ export function VideoPlayer({
     if (!playbackBar$) return
     playbackBar$.assign({
       visible: !shouldSuppressPlayback,
-      canSeek: canSeekProgress,
       heatmap: reactionHeatmap,
     })
-  }, [canSeekProgress, playbackBar$, reactionHeatmap, shouldSuppressPlayback])
+  }, [playbackBar$, reactionHeatmap, shouldSuppressPlayback])
+
+  useEffect(() => {
+    if (!playbackBar$) return
+    // Native status isn't React state. Ready can arrive with an unchanged
+    // total, and the first usable live head can arrive after ready.
+    const publishSeekability = () => {
+      playbackBar$.canSeek.set(!!readSeekTimeline())
+    }
+    publishSeekability()
+    const subscription = player.addListener('statusChange', publishSeekability)
+    const dispose = state$.duration.onChange(publishSeekability)
+    return () => {
+      subscription.remove()
+      dispose()
+      playbackBar$.scrubbing.set(false)
+    }
+  }, [playbackBar$, player, readSeekTimeline, state$])
 
   useEffect(() => {
     if (!playbackBar$) return
@@ -1644,7 +1693,7 @@ export function VideoPlayer({
           }
         }
       },
-      canScrub: () => canSeekProgressRef.current,
+      canScrub: () => !!readSeekTimeline(),
       isScrubbing: () => isScrubbingRef.current,
       beginScrub,
       scrubTo,
@@ -1657,6 +1706,7 @@ export function VideoPlayer({
       isLive,
       liveEdgePlayback,
       pictureInPicturePlayback,
+      readSeekTimeline,
       scrubTo,
       seekToPlaybackMs,
       state$,
