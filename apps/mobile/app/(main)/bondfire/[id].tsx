@@ -42,6 +42,7 @@ import {
   type ScrollToIndexFailedInfo,
   STUCK_PROCESSING_TELEMETRY_THRESHOLD_MS,
 } from './_lib/bondfireDetailHelpers'
+import { createLiveHandoff } from './_lib/liveWatch'
 import type { ThreadCatchUp } from './_lib/threadCatchUp'
 import { useBondfireThreadPosition } from './_lib/useBondfireThreadPosition'
 import { useBondfireVideoUrls } from './_lib/useBondfireVideoUrls'
@@ -150,7 +151,7 @@ export default function BondfireDetailScreen() {
   const hasRedirectedToJoinGate = useRef(false)
   useEffect(() => {
     if (hasRedirectedToJoinGate.current) return
-    if (!campContext || !campContext.camp) return
+    if (!campContext?.camp) return
     if (!campContext.bondfire?.campId) return
     if (campContext.membership?.status === 'active') return
     if (campContext.hasInviteClaim) return
@@ -392,6 +393,9 @@ export default function BondfireDetailScreen() {
     onArrival: snapshotArrival,
   })
 
+  const activeVideoId = bondfireData && getWatchTarget(bondfireData, currentVideoIndex)?.videoId
+  const liveHandoff = useMemo(() => createLiveHandoff(activeVideoId ?? undefined), [activeVideoId])
+
   const unavailableLinkRef = useRef<string | null>(null)
   useEffect(() => {
     const key = `${bondfireId}:${deepLinkVideoId}`
@@ -467,10 +471,10 @@ export default function BondfireDetailScreen() {
       const target = getWatchTarget(bondfireData, currentVideoIndex)
       if (!target) return
 
-      // Not deduped like the progress milestones: if the 90% `complete` was
-      // rejected (the player's duration can differ from the server's), the
-      // end of playback is the retry. The server drops a true duplicate.
-      submitWatchEvent(target, 'complete', Math.round(positionMs), durationMs)
+      // A restored playhead can cross 90% and reach the end in one tick.
+      // Ordinary VOD watches retain the end retry for a rejected 90% event.
+      const complete = liveHandoff.wasRestored() ? recordWatchEventOnce : submitWatchEvent
+      complete(target, 'complete', Math.round(positionMs), durationMs)
 
       const lastVideoIndex = bondfireData.videos.length
       if (currentVideoIndex < lastVideoIndex) {
@@ -480,7 +484,7 @@ export default function BondfireDetailScreen() {
         })
       }
     },
-    [bondfireData, currentVideoIndex, submitWatchEvent],
+    [bondfireData, currentVideoIndex, liveHandoff, recordWatchEventOnce, submitWatchEvent],
   )
 
   const handleVideoStart = useCallback(() => {
@@ -645,6 +649,7 @@ export default function BondfireDetailScreen() {
             }
       }
       videoItems={videoItems}
+      liveHandoff={liveHandoff}
       currentVideoIndex={currentVideoIndex}
       isFocused={isFocused}
       isAppActive={isAppActive}

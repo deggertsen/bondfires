@@ -22,6 +22,7 @@ import type {
 } from '../_lib/bondfireDetailHelpers'
 import { SCREEN_WIDTH } from '../_lib/bondfireDetailHelpers'
 import {
+  type LiveHandoff,
   PLAYBACK_HEADER_BOTTOM_PADDING,
   PLAYBACK_HEADER_HEIGHT,
   PLAYBACK_HEADER_TOP_PADDING,
@@ -50,6 +51,7 @@ export function BondfirePlaybackScreen({
   canInvite,
   respondContext,
   videoItems,
+  liveHandoff,
   currentVideoIndex,
   isFocused,
   isAppActive,
@@ -80,6 +82,7 @@ export function BondfirePlaybackScreen({
     | { campId?: string | null; membershipStatus?: string | null; loaded: boolean }
     | undefined
   videoItems: BondfireVideoItem[]
+  liveHandoff: LiveHandoff
   currentVideoIndex: number
   isFocused: boolean
   isAppActive: boolean
@@ -275,6 +278,7 @@ export function BondfirePlaybackScreen({
               isMainVideo={item.isMainVideo}
               responseIndex={item.responseIndex}
               isLive={item.isLive}
+              liveHandoff={item.key === liveHandoff.videoId ? liveHandoff : undefined}
               isSegmented={item.isSegmented}
               segmentRecordingId={item.segmentRecordingId}
               recordingStopped={item.recordingStopped}

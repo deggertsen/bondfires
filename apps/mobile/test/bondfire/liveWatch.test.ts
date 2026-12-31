@@ -1,8 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import {
+  createLiveHandoff,
   liveWatchLabel,
   PRESENCE_LABEL,
   playbackClock,
+  playbackSeekTarget,
+  playbackTimeline,
   presenceTop,
 } from '../../app/(main)/bondfire/_lib/liveWatch'
 
@@ -42,5 +45,61 @@ describe('live watch presentation', () => {
       progress: 0.6,
     })
     expect(playbackClock(12, 12, 24, 20).totalMs).toBe(24000)
+  })
+})
+
+describe('live timeline', () => {
+  it.each([NaN, 0, Infinity])(
+    'uses the live offset before buffer or receipts with duration %s',
+    (duration) => {
+      const timeline = playbackTimeline(30, duration, 40, 80, { offset: 30 })
+      expect(playbackClock(30, duration, 40, 80, { offset: 30 })).toEqual({
+        elapsedMs: 30000,
+        totalMs: 60000,
+        progress: 0.5,
+      })
+      expect(playbackSeekTarget(timeline, { fraction: 0.25 })).toBe(15)
+      expect(playbackSeekTarget(timeline, { fraction: -1 })).toBe(0)
+      expect(playbackSeekTarget(timeline, { fraction: 1.2 })).toBe(60)
+      expect(playbackSeekTarget(timeline, { positionMs: 75000 })).toBe(60)
+      expect(playbackSeekTarget(timeline, { fraction: NaN })).toBeNull()
+      expect(playbackSeekTarget(timeline, { positionMs: Infinity })).toBeNull()
+    },
+  )
+
+  it('falls back to buffered media, receipts and elapsed time only for live seeks', () => {
+    expect(playbackTimeline(10, NaN, 20, 40, { offset: null }).seekEnd).toBe(20)
+    expect(playbackTimeline(10, 0, -1, 40, { offset: -1 }).seekEnd).toBe(40)
+    expect(playbackTimeline(10, Infinity, 2, 0, { offset: NaN }).seekEnd).toBe(10)
+    expect(playbackTimeline(10, NaN, 20, 40).seekEnd).toBe(0)
+    expect(
+      playbackSeekTarget(playbackTimeline(0, 0, -1, 0, { offset: null }), { fraction: 1 }),
+    ).toBeNull()
+  })
+})
+
+describe('live recording handoff', () => {
+  it('retains the last valid position through missing metadata and consumes it once', () => {
+    const handoff = createLiveHandoff('video')
+    expect(handoff.takeForVod(30)).toBeNull()
+    handoff.remember(20)
+    handoff.remember(5)
+    handoff.remember(NaN)
+    handoff.remember(-1)
+    expect(handoff.takeForVod(Infinity)).toBeNull()
+    expect(handoff.takeForVod(0)).toBeNull()
+    expect(handoff.wasRestored()).toBe(false)
+    expect(handoff.takeForVod(30)).toBe(5)
+    expect(handoff.wasRestored()).toBe(true)
+    expect(handoff.takeForVod(30)).toBeNull()
+  })
+
+  it.each([
+    [60, 59.75],
+    [0.2, 0],
+  ])('leaves room before the end of a %ss recording', (duration, expected) => {
+    const handoff = createLiveHandoff('video')
+    handoff.remember(65)
+    expect(handoff.takeForVod(duration)).toBe(expected)
   })
 })

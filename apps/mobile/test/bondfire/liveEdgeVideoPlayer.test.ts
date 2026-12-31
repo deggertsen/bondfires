@@ -9,6 +9,7 @@ import {
   type VideoPlayerProps,
 } from '../../app/(main)/bondfire/_components/VideoPlayer'
 import { LIVE_EDGE_BUFFER_HOLD_MS } from '../../app/(main)/bondfire/_lib/liveEdgePlayback'
+import { createLiveHandoff } from '../../app/(main)/bondfire/_lib/liveWatch'
 import type { PlaybackBarState } from '../../app/(main)/bondfire/_lib/videoPlayerState'
 
 const native = vi.hoisted(() => ({
@@ -45,6 +46,8 @@ const { store, playback } = await vi.hoisted(async () => {
     playing: false,
     status: 'readyToPlay',
     currentTime: 10,
+    currentOffsetFromLive: null as number | null,
+    bufferedPosition: -1,
     duration: 60,
     playbackRate: 1,
     maxResolution: null as { width: number; height: number } | null,
@@ -195,6 +198,8 @@ describe('live-edge VideoPlayer integration', () => {
     store.preferences.autoplayVideos.set(true)
     store.preferences.playbackSpeed.set(1)
     playback.player.playing = false
+    playback.player.currentOffsetFromLive = null
+    playback.player.bufferedPosition = -1
     playback.player.status = 'readyToPlay'
     native.play.mockImplementation(() => {
       playback.player.playing = true
@@ -492,6 +497,129 @@ describe('live-edge VideoPlayer integration', () => {
     expect(snapshot).toEqual({ progress: 0.5, elapsedMs: 60000, durationMs: 120000 })
     // Scrubbing is not watching: watch milestones only follow real playback.
     expect(onProgress).not.toHaveBeenCalled()
+  })
+
+  it('rewinds during a live hold and can pace again at the head without watch milestones', async () => {
+    const { observable } = await import('@legendapp/state')
+    const playbackBar$ = observable<PlaybackBarState>({
+      visible: false,
+      canSeek: false,
+      scrubbing: false,
+      progress: 0,
+      elapsedMs: 0,
+      durationMs: 0,
+      heatmap: null,
+    })
+    const ref = createRef<VideoPlayerHandle>()
+    const onScrubbingChange = vi.fn()
+    playback.player.duration = NaN
+    playback.player.currentTime = 40
+    playback.player.currentOffsetFromLive = 0
+    await act(async () =>
+      renderer.update(
+        createElement(VideoPlayer, { ...props, playbackBar$, ref, onScrubbingChange }),
+      ),
+    )
+    await act(async () => emit('timeUpdate', { currentTime: 40 }))
+    expect(playbackBar$.progress.peek()).toBe(1)
+    await status('loading')
+    expect(playbackBar$.canSeek.peek()).toBe(false)
+    expect(ref.current?.beginScrub(0.25)).toBeNull()
+    await status('readyToPlay')
+    expect(playbackBar$.canSeek.peek()).toBe(true)
+    await act(async () => {
+      ref.current?.beginScrub(0.25)
+    })
+    expect(onScrubbingChange).toHaveBeenLastCalledWith(true)
+    expect(playback.player.playing).toBe(true)
+    expect(playback.player.currentTime).toBe(10)
+    await act(async () => {
+      ref.current?.endScrub(1)
+    })
+    expect(playback.player.currentTime).toBe(40)
+    expect(onScrubbingChange).toHaveBeenLastCalledWith(false)
+    await act(async () => emit('playToEnd', {}))
+    expect(host('LoadingOverlay').props.isHoldingLiveEdge).toBe(true)
+    expect(props.onProgress).not.toHaveBeenCalled()
+    expect(props.onComplete).not.toHaveBeenCalled()
+  })
+
+  it('drops a queued live seek on page change and rejects invalid and unready seeks', async () => {
+    const ref = createRef<VideoPlayerHandle>()
+    const onScrubbingChange = vi.fn()
+    const watch = { ...props, ref, onScrubbingChange }
+    await act(async () => renderer.update(createElement(VideoPlayer, watch)))
+    playback.player.duration = 0
+    playback.player.bufferedPosition = 30
+    await act(async () => {
+      ref.current?.seekToPlaybackMs(12000)
+      ref.current?.seekToPlaybackMs(NaN)
+    })
+    expect(playback.player.currentTime).toBe(12)
+    await act(async () => {
+      ref.current?.beginScrub(0.2)
+      ref.current?.scrubTo(0.8)
+    })
+    const previous = playback.player
+    await act(async () =>
+      renderer.update(createElement(VideoPlayer, { ...watch, isActive: false })),
+    )
+    await tick()
+    expect(onScrubbingChange).toHaveBeenLastCalledWith(false)
+    expect(ref.current?.isScrubbing()).toBe(false)
+    expect(ref.current?.beginScrub(0.25)).toBeNull()
+    expect(previous.currentTime).toBe(6)
+    expect(playback.player.currentTime).toBe(0)
+  })
+
+  it('keeps a live position across the processing unmount and restores only once on VOD ready', async () => {
+    const liveHandoff = createLiveHandoff('fire')
+    await act(async () => renderer.update(createElement(VideoPlayer, { ...props, liveHandoff })))
+    await act(async () => emit('timeUpdate', { currentTime: 61 }))
+    await act(async () => renderer.unmount())
+    playback.player.status = 'loading'
+    const vod = { ...props, liveHandoff, isLive: false, videoUrl: 'https://example.com/vod.m3u8' }
+    await act(async () => {
+      renderer = create(createElement(VideoPlayer, vod))
+    })
+    expect(playback.player.currentTime).toBe(0)
+    await status('readyToPlay')
+    expect(playback.player.currentTime).toBe(59.75)
+    expect(props.onProgress).not.toHaveBeenCalled()
+    expect(props.onComplete).not.toHaveBeenCalled()
+    playback.player.currentTime = 12
+    await status('readyToPlay')
+    expect(playback.player.currentTime).toBe(12)
+    await act(async () =>
+      renderer.update(createElement(VideoPlayer, { ...vod, bondfireTitle: 'Updated' })),
+    )
+    expect(playback.player.currentTime).toBe(0)
+  })
+
+  it('restores an explicit live rewind even if the VOD is ready before listeners attach', async () => {
+    const liveHandoff = createLiveHandoff('fire')
+    const ref = createRef<VideoPlayerHandle>()
+    const watch = { ...props, liveHandoff, ref }
+    await act(async () => renderer.update(createElement(VideoPlayer, watch)))
+    await act(async () => {
+      playback.player.duration = NaN
+      playback.player.bufferedPosition = 40
+      ref.current?.beginScrub(0.5)
+      ref.current?.endScrub(0.25)
+    })
+    await act(async () =>
+      renderer.update(createElement(VideoPlayer, { ...watch, isLive: false, videoUrl: null })),
+    )
+    expect(playback.player.currentTime).toBe(0)
+    await act(async () =>
+      renderer.update(createElement(VideoPlayer, { ...watch, isLive: false, videoUrl: 'vod' })),
+    )
+    expect(playback.player.currentTime).toBe(10)
+    await act(async () => {
+      vi.advanceTimersByTime(300)
+      emit('timeUpdate', { currentTime: 15 })
+    })
+    expect(props.onProgress).toHaveBeenCalledWith(0.25, 15000, 60000)
   })
 
   it('throttles drag seeks and publishes the clock to the screen-level bar', async () => {
