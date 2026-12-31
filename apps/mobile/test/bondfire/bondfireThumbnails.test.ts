@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import type { Id } from '../../../../convex/_generated/dataModel'
 import {
   getBondfireThumbnailPlayback,
+  getBondfireThumbnailSpeaker,
   getCachedBondfireThumbnail,
   getPendingBondfireThumbnails,
 } from '../../lib/bondfireThumbnails'
@@ -51,5 +52,43 @@ describe('R2 thumbnail references', () => {
         new Set(['bondfire:three']),
       ).map((item) => item.cacheKey),
     ).toEqual(['bondfire:one'])
+  })
+})
+
+describe('no-frame thumbnail fallback speaker', () => {
+  it('names the latest responder after the newest video', () => {
+    const fire = {
+      _id: 'bondfire-1',
+      creatorName: 'Old Spark Creator',
+      latestResponseBondfireVideoId: 'response-1' as Id<'bondfireVideos'>,
+      latestResponseCreatorName: 'Latest Responder',
+      latestResponseCreatorPhotoUrl: 'photo://responder',
+    }
+    expect(getBondfireThumbnailSpeaker(fire)).toEqual({
+      name: 'Latest Responder',
+      photoUrl: 'photo://responder',
+    })
+  })
+
+  it('falls back to the spark creator when there are no responses', () => {
+    expect(
+      getBondfireThumbnailSpeaker({ _id: 'bondfire-1', creatorName: 'Spark Creator' } as never),
+    ).toEqual({
+      name: 'Spark Creator',
+      photoUrl: undefined,
+    })
+    expect(getBondfireThumbnailSpeaker({ _id: 'bondfire-1' } as never)).toEqual({
+      name: undefined,
+      photoUrl: undefined,
+    })
+  })
+
+  it("never reuses another video's frame and tolerates unknown responders", () => {
+    const fire = {
+      _id: 'bondfire-1',
+      creatorName: 'Spark Creator',
+      latestResponseBondfireVideoId: 'response-1' as Id<'bondfireVideos'>,
+    }
+    expect(getBondfireThumbnailSpeaker(fire)).toEqual({ name: undefined, photoUrl: undefined })
   })
 })

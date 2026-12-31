@@ -3,6 +3,7 @@ import { mediaBackendEnabled } from '../packages/media/src/environment'
 import {
   MAX_SEGMENT_BYTES,
   MAX_SEGMENTS,
+  MAX_THUMBNAIL_BYTES,
   MEDIA_AUDIENCE,
   signCapability,
 } from '../packages/media/src/protocol'
@@ -19,6 +20,13 @@ import {
   query,
 } from './_generated/server'
 import { auth } from './auth'
+import {
+  buildViewerVisibilityContext,
+  isBondfireVisibleToViewer,
+  isUserContentVisibleToViewer,
+  type ViewerVisibilityContext,
+} from './bondfireVisibility'
+import { isModeratedContentVisible } from './contentSafety'
 import { getEntitlementSubscriptionTier, getTierMaxVideoDurationMs } from './entitlements'
 import { throwUserError } from './errors'
 import { recordingMaxDurationSeconds } from './lib/recordingLimits'
@@ -823,3 +831,222 @@ export const captions = internalQuery({
     return { captionsVtt: body.captionsVtt ?? null }
   },
 })
+
+/** Record id → its stored-frame recording, without touching viewer authorization. */
+export const thumbnailSource = internalQuery({
+  args: { recordId: v.union(v.id('bondfires'), v.id('bondfireVideos')) },
+  handler: async (ctx, { recordId }) => {
+    const record = await ctx.db.get(recordId)
+    if (!record?.segmentRecordingId) return null
+    const recording = await ctx.db.get(record.segmentRecordingId)
+    if (recording?.status !== 'ready') return null
+    return { recordingId: recording._id, thumbnailChecksum: recording.thumbnailChecksum ?? null }
+  },
+})
+
+/**
+ * Private stored-frame read uses the same current membership/moderation/deletion
+ * checks as video playback. A recording someone can no longer open loses the
+ * frame too.
+ */
+export const readThumbnail = internalQuery({
+  args: { recordingId: v.id('segmentRecordings'), userId: v.id('users') },
+  handler: async (ctx, args) => {
+    requireSegmentMedia()
+    const recording = await ctx.db.get(args.recordingId)
+    if (!recording) throw new Error('Forbidden')
+    await linkedAccess(ctx, recording, args.userId)
+    if (!recording.thumbnailChecksum) return { exists: false, checksum: null }
+    return { exists: true, checksum: recording.thumbnailChecksum }
+  },
+})
+
+/**
+ * Record the stored frame after the Worker verified and stored the upload.
+ * Upload-owner receipts may land while the recording is still uploading; a
+ * backfill always marks finished recordings. The frame is immutable: the first
+ * checksum wins and conflicting marks are rejected.
+ */
+export const markThumbnail = internalMutation({
+  args: {
+    recordingId: v.id('segmentRecordings'),
+    checksum: v.string(),
+    size: v.number(),
+  },
+  handler: async (ctx, args) => {
+    requireSegmentMedia()
+    const recording = await ctx.db.get(args.recordingId)
+    if (!recording || recording.status === 'cancelled') throw new Error('Forbidden')
+    if (
+      !/^[a-f0-9]{64}$/.test(args.checksum) ||
+      !Number.isInteger(args.size) ||
+      args.size < 1 ||
+      args.size > MAX_THUMBNAIL_BYTES
+    )
+      throw new Error('Invalid thumbnail')
+    if (recording.thumbnailChecksum === args.checksum) return
+    if (recording.thumbnailChecksum) throw new Error('Conflicting thumbnail')
+    await ctx.db.patch(recording._id, { thumbnailChecksum: args.checksum, updatedAt: Date.now() })
+  },
+})
+
+const BACKFILL_PAGE_SIZE = 100
+/** Idempotent backfill discovery: ready recordings without a stored frame yet. */
+export const backfillPage = internalQuery({
+  args: { cursor: v.union(v.string(), v.null()) },
+  handler: async (ctx, { cursor }) => {
+    requireSegmentMedia()
+    const candidates = ctx.db
+      .query('segmentRecordings')
+      .withIndex('by_status_created', (q) => q.eq('status', 'ready'))
+      .order('desc')
+    const page = await candidates.paginate({ cursor: cursor ?? null, numItems: BACKFILL_PAGE_SIZE })
+    const recordingIds = page.page
+      .filter((recording) => recording.segmentCount > 0 && !recording.thumbnailChecksum)
+      .map(({ _id }) => _id)
+    return { recordingIds, cursor: page.isDone ? null : page.continueCursor }
+  },
+})
+
+export type ThumbnailCandidate =
+  | { kind: 'import'; importId: Id<'mediaImports'> }
+  | { kind: 'recording'; recordingId: Id<'segmentRecordings'> }
+  | null
+
+/**
+ * One internal query resolves every row's thumbnail source, sharing a single
+ * viewer context across membership/moderation checks. Delivery of imported
+ * frames still verifies per item afterward; native frames are fully checked
+ * here. Anything unverifiable resolves to null and the row falls back.
+ */
+export const thumbnailBatch = internalQuery({
+  args: {
+    recordIds: v.array(v.union(v.id('bondfires'), v.id('bondfireVideos'))),
+    userId: v.id('users'),
+  },
+  handler: async (ctx, { recordIds, userId }) => {
+    // Deliberately not gated on segment media: the same query serves legacy
+    // imported rows, and deployments with media disabled still resolve those.
+    const viewer = await buildViewerVisibilityContext(ctx, userId)
+    return await Promise.all(
+      recordIds.map((recordId) => thumbnailCandidateFor(ctx, viewer, userId, recordId)),
+    )
+  },
+})
+
+async function thumbnailCandidateFor(
+  ctx: QueryCtx,
+  viewer: ViewerVisibilityContext,
+  userId: Id<'users'>,
+  recordId: Id<'bondfires'> | Id<'bondfireVideos'>,
+): Promise<ThumbnailCandidate> {
+  try {
+    const record = await ctx.db.get(recordId)
+    if (!record) return null
+    if (record.segmentRecordingId) return await nativeCandidate(ctx, viewer, userId, record)
+    return await importCandidate(ctx, viewer, userId, record)
+  } catch {
+    // Batch isolation: one unresolvable row never poisons the batch.
+    return null
+  }
+}
+
+/** Native recordings deliver their stored frame behind the playback checks. */
+async function nativeCandidate(
+  ctx: QueryCtx,
+  viewer: ViewerVisibilityContext,
+  userId: Id<'users'>,
+  record: Doc<'bondfires'> | Doc<'bondfireVideos'>,
+): Promise<ThumbnailCandidate> {
+  const recording = record.segmentRecordingId ? await ctx.db.get(record.segmentRecordingId) : null
+  if (!recording || recording.status !== 'ready' || !recording.thumbnailChecksum) return null
+  const owner = await ctx.db.get(recording.userId)
+  if (!owner || owner.accountDeletionStatus) return null
+  const visible = recording.responseId
+    ? await nativeResponseVisible(ctx, viewer, userId, recording)
+    : await nativeSparkVisible(ctx, viewer, userId, recording)
+  if (!visible) return null
+  return { kind: 'recording', recordingId: recording._id }
+}
+
+async function nativeResponseVisible(
+  ctx: QueryCtx,
+  viewer: ViewerVisibilityContext,
+  userId: Id<'users'>,
+  recording: Doc<'segmentRecordings'>,
+): Promise<boolean> {
+  if (recording.status === 'cancelled') return false
+  const response = recording.responseId ? await ctx.db.get(recording.responseId) : null
+  const bondfire = response && (await ctx.db.get(response.bondfireId))
+  if (!response || !bondfire || response.segmentRecordingId !== recording._id) return false
+  if (!viewer.user) return false
+  return (
+    (await isBondfireVisibleToViewer(ctx, bondfire, viewer, {
+      allowAdminModerationReview: true,
+    })) &&
+    (await isUserContentVisibleToViewer(ctx, response.userId, viewer)) &&
+    isModeratedContentVisible(response.moderationStatus, {
+      isOwner: response.userId === userId,
+      isAdmin: viewer.isAdmin,
+    })
+  )
+}
+
+async function nativeSparkVisible(
+  ctx: QueryCtx,
+  viewer: ViewerVisibilityContext,
+  userId: Id<'users'>,
+  recording: Doc<'segmentRecordings'>,
+): Promise<boolean> {
+  if (recording.status === 'cancelled') return false
+  const bondfire = recording.bondfireId && (await ctx.db.get(recording.bondfireId))
+  if (!bondfire || bondfire.segmentRecordingId !== recording._id) return false
+  if (!viewer.user) return false
+  return await isBondfireVisibleToViewer(ctx, bondfire, viewer, {
+    allowAdminModerationReview: true,
+  })
+}
+
+/**
+ * Mirrors mediaImports lookup + authorize with a shared viewer context: the
+ * record must remain the linked, ready, unexpired source of a ready import,
+ * and the frame must pass the same membership/moderation/deletion checks.
+ */
+async function importCandidate(
+  ctx: QueryCtx,
+  viewer: ViewerVisibilityContext,
+  userId: Id<'users'>,
+  record: Doc<'bondfires'> | Doc<'bondfireVideos'>,
+): Promise<ThumbnailCandidate> {
+  if (record.videoStatus !== 'ready') return null
+  const item = await ctx.db
+    .query('mediaImports')
+    .withIndex('by_record', (q) => q.eq('recordId', record._id))
+    .unique()
+  if (
+    !item ||
+    item.status !== 'ready' ||
+    record.segmentRecordingId ||
+    record.muxAssetId !== item.muxAssetId ||
+    record.muxPlaybackId !== item.muxPlaybackId
+  ) {
+    return null
+  }
+  const owner = await ctx.db.get(record.userId)
+  if (!owner || owner.accountDeletionStatus || !viewer.user) return null
+  if ('bondfireId' in record && record.bondfireId !== undefined) {
+    if (record.expiresAt !== undefined && record.expiresAt <= Date.now()) return null
+    const bondfire = await ctx.db.get(record.bondfireId)
+    if (
+      !bondfire ||
+      !(await isBondfireVisibleToViewer(ctx, bondfire, viewer, {
+        allowAdminModerationReview: true,
+      }))
+    ) {
+      return null
+    }
+  } else if (record.expiresAt !== undefined && record.expiresAt <= Date.now()) {
+    return null
+  }
+  return { kind: 'import', importId: item._id }
+}

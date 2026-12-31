@@ -113,6 +113,8 @@ interface NativeLivePublisher {
   startSegmentPreview?: (options: LivePublisherPreviewOptions) => Promise<void>
   startSegmentRecording?: (localId: string, maxDuration: number) => Promise<void>
   stopSegmentRecording?: () => Promise<number>
+  /** Best-effort stored frame from the local capture; false when none was written. */
+  extractSegmentThumbnail?: (localId: string) => Promise<boolean>
   isAvailable?: () => Promise<boolean>
   getCameraCount?: () => Promise<number>
   startPreview?: (options: LivePublisherPreviewOptions) => Promise<void>
@@ -199,6 +201,13 @@ export const BondfireLivePublisher = {
   },
   stopSegmentRecording() {
     return nativeModule?.stopSegmentRecording?.() ?? unavailablePromise()
+  },
+  /**
+   * Fire-and-forget stored frame for a finished capture. Best-effort on the
+   * native side: a failure simply leaves no frame behind.
+   */
+  extractSegmentThumbnail(localId: string) {
+    return nativeModule?.extractSegmentThumbnail?.(localId) ?? Promise.resolve(false)
   },
   isAvailable() {
     return nativeModule?.isAvailable?.() ?? Promise.resolve(false)

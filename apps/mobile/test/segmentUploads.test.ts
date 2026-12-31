@@ -7,6 +7,7 @@ const state = vi.hoisted(() => ({
   failSegment: false,
   failureStatus: 503 as number | undefined,
   hangSegment: false,
+  failThumbnail: false,
   cancel: vi.fn(async () => {}),
   warn: vi.fn(),
   uploaded: [] as string[],
@@ -53,9 +54,15 @@ vi.mock('expo-file-system/legacy', () => ({
       state.uploaded.push(path.split('/').pop() ?? '')
       await state.onUpload(path)
       if (state.hangSegment && path.endsWith('.m4s')) return new Promise(() => {})
+      if (state.failThumbnail && path.endsWith('thumbnail.jpg')) return { status: 500 }
       return { status: state.failSegment && path.endsWith('.m4s') ? state.failureStatus : 204 }
     },
   })),
+  uploadAsync: vi.fn(async (_url: string, path: string) => {
+    state.uploaded.push(path.split('/').pop() ?? '')
+    await state.onUpload(path)
+    return { status: state.failThumbnail && path.endsWith('thumbnail.jpg') ? 500 : 204 }
+  }),
 }))
 const id = '00000000-0000-4000-8000-000000000001'
 const root = 'file:///documents/segment-uploads/'
@@ -83,6 +90,7 @@ beforeEach(() => {
   state.failSegment = false
   state.failureStatus = 503
   state.hangSegment = false
+  state.failThumbnail = false
   state.onUpload = async () => {}
   vi.clearAllMocks()
   vi.stubEnv('EXPO_PUBLIC_SEGMENT_MEDIA', '1')
@@ -590,5 +598,83 @@ describe('upload status reporting', () => {
     expect(seen.latest()).toEqual([])
     await queue.runSegmentUploads(convex, 'different')
     expect(seen.latest()).toEqual([])
+  })
+})
+
+describe('stored frame upload', () => {
+  it('uploads a frame the extractor already wrote, then completes the job', async () => {
+    const queue = await import('../lib/media/segmentUploads')
+    const convex = client()
+    queue.setSegmentUploadOwner('owner')
+    await queue.prepareSegmentJob('owner', { localId: id, isResponse: false })
+    seedCapture()
+    state.files.set(`${dir}thumbnail.jpg`, 'frame')
+    await queue.runSegmentUploads(convex, 'owner')
+    expect(state.uploaded.includes('thumbnail.jpg')).toBe(true)
+    expect(state.files.has(`${root}${id}.json`)).toBe(false)
+    expect(state.files.has(dir)).toBe(false)
+  })
+
+  it('gives a running extractor a short grace window before completing', async () => {
+    vi.useFakeTimers()
+    const queue = await import('../lib/media/segmentUploads')
+    const convex = client()
+    queue.setSegmentUploadOwner('owner')
+    await queue.prepareSegmentJob('owner', { localId: id, isResponse: false })
+    seedCapture()
+    queue.expectSegmentThumbnail(id)
+    setTimeout(() => state.files.set(`${dir}thumbnail.jpg`, 'frame'), 500)
+    const run = queue.runSegmentUploads(convex, 'owner')
+    await vi.advanceTimersByTimeAsync(600)
+    await run
+    expect(state.uploaded.includes('thumbnail.jpg')).toBe(true)
+    expect(state.files.has(`${root}${id}.json`)).toBe(false)
+  })
+
+  it('completes without a frame when the extractor never writes one', async () => {
+    vi.useFakeTimers()
+    const queue = await import('../lib/media/segmentUploads')
+    const convex = client()
+    queue.setSegmentUploadOwner('owner')
+    await queue.prepareSegmentJob('owner', { localId: id, isResponse: false })
+    seedCapture()
+    queue.expectSegmentThumbnail(id)
+    const run = queue.runSegmentUploads(convex, 'owner')
+    await vi.advanceTimersByTimeAsync(2_600)
+    await run
+    expect(state.uploaded.includes('thumbnail.jpg')).toBe(false)
+    expect(state.files.has(`${root}${id}.json`)).toBe(false)
+  })
+
+  it('completes without waiting when no capture-side frame was expected', async () => {
+    vi.useFakeTimers()
+    const queue = await import('../lib/media/segmentUploads')
+    const convex = client()
+    queue.setSegmentUploadOwner('owner')
+    await queue.prepareSegmentJob('owner', { localId: id, isResponse: false })
+    seedCapture()
+    const run = queue.runSegmentUploads(convex, 'owner')
+    await vi.advanceTimersByTimeAsync(0)
+    await run
+    expect(state.uploaded.includes('thumbnail.jpg')).toBe(false)
+    expect(state.files.has(`${root}${id}.json`)).toBe(false)
+  })
+
+  it('never lets a failed frame upload fail or delay the completed video', async () => {
+    const queue = await import('../lib/media/segmentUploads')
+    const convex = client()
+    queue.setSegmentUploadOwner('owner')
+    await queue.prepareSegmentJob('owner', { localId: id, isResponse: false })
+    seedCapture()
+    state.files.set(`${dir}thumbnail.jpg`, 'frame')
+    state.failThumbnail = true
+    await queue.runSegmentUploads(convex, 'owner')
+    expect(state.warn).toHaveBeenCalledWith(
+      'segment:thumbnail:failed',
+      expect.any(String),
+      expect.objectContaining({ localId: id, status: 500 }),
+    )
+    expect(state.files.has(`${root}${id}.json`)).toBe(false)
+    expect(state.files.has(dir)).toBe(false)
   })
 })

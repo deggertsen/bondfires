@@ -9,6 +9,14 @@ export type BondfireThumbnailFields = {
   latestResponseBondfireVideoId?: Id<'bondfireVideos'>
   latestResponseMuxPlaybackId?: string
   latestResponseMuxPlaybackPolicy?: 'public' | 'signed'
+  /**
+   * Who speaks in the latest video, for the no-frame thumbnail fallback.
+   * Present on rows the server decorated; the spark creator otherwise.
+   */
+  latestResponseCreatorName?: string
+  latestResponseCreatorPhotoUrl?: string
+  /** Row creator, the fallback speaker when the newest video is the spark. */
+  creatorName?: string | null
 }
 
 export type BondfireThumbnailPlayback = {
@@ -48,6 +56,24 @@ export function getCachedBondfireThumbnail(
 ) {
   const playback = getBondfireThumbnailPlayback(bondfire)
   return playback ? (thumbnailUrls[playback.cacheKey] ?? null) : null
+}
+
+/**
+ * Who to show when the newest video has no frame: its creator (the latest
+ * responder), or the spark creator when there are no responses. Never another
+ * video's frame — that can name the wrong speaker.
+ */
+export function getBondfireThumbnailSpeaker(bondfire: BondfireThumbnailFields): {
+  name?: string | null
+  photoUrl?: string | null
+} {
+  if (bondfire.latestResponseBondfireVideoId) {
+    return {
+      name: bondfire.latestResponseCreatorName,
+      photoUrl: bondfire.latestResponseCreatorPhotoUrl,
+    }
+  }
+  return { name: bondfire.creatorName, photoUrl: undefined }
 }
 
 /**

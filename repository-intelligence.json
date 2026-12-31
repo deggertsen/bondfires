@@ -221,6 +221,7 @@
         "scripts/lib/release-symbols.mjs",
         "scripts/release-symbols.test.mjs",
         "scripts/migrate-mux-r2.mjs",
+   "scripts/backfill-segment-thumbnails.mjs",
         "scripts/mobile-release-preflight.mjs",
         "scripts/refresh-ios-provisioning-profile.sh",
         "RELEASE_PROCESS.md"

@@ -39,6 +39,9 @@ type ThreadSummary = Doc<'bondfires'> & {
   latestResponseBondfireVideoId?: Id<'bondfireVideos'>
   latestResponseMuxPlaybackId?: string
   latestResponseMuxPlaybackPolicy?: 'public' | 'signed'
+  /** Latest video's creator, for the thumbnail's no-frame fallback. */
+  latestResponseCreatorName?: string
+  latestResponseCreatorPhotoUrl?: string
   /**
    * Who an unread row names: the global first unwatched creator in thread
    * order. Detail starts within its loaded window, which may be newer. Falls
@@ -115,6 +118,7 @@ async function getThreadResponseSummary(
   let scanned = 0
   let newestVisibleAt = bondfire.createdAt
   let latestResponsePlayback: VideoPlaybackReference | null = null
+  let latestResponseCreatorId: Id<'users'> | null = null
   const responseAuthors = new Set<Id<'users'>>()
   for await (const response of responses) {
     // Finish the newest timestamp's ties: the viewer may have posted at exactly
@@ -124,7 +128,10 @@ async function getThreadResponseSummary(
     }
     scanned++
     if (await isVisible(response)) {
-      latestResponsePlayback ??= getPlayableVideoPlayback(response)
+      if (!latestResponsePlayback) {
+        latestResponsePlayback = getPlayableVideoPlayback(response)
+        latestResponseCreatorId = response.userId
+      }
       newestVisibleAt = Math.max(newestVisibleAt, response.createdAt)
       if (await getUserCached(ctx, args.viewer, response.userId)) {
         responseAuthors.add(response.userId)
@@ -139,7 +146,7 @@ async function getThreadResponseSummary(
     if (scanned === THREAD_RESPONSE_SCAN_LIMIT) break
   }
 
-  return { participants, latestResponsePlayback }
+  return { participants, latestResponsePlayback, latestResponseCreatorId }
 }
 
 /**
@@ -235,14 +242,17 @@ export async function buildThreadSummary(
     pinnedUserIds: Set<Id<'users'>>
   },
 ): Promise<ThreadSummary | null> {
-  const { participants: participantMap, latestResponsePlayback } = await getThreadResponseSummary(
-    ctx,
-    args.bondfire,
-    {
-      viewer: args.viewer,
-      viewerId: args.viewerId,
-    },
-  )
+  const {
+    participants: participantMap,
+    latestResponsePlayback,
+    latestResponseCreatorId,
+  } = await getThreadResponseSummary(ctx, args.bondfire, {
+    viewer: args.viewer,
+    viewerId: args.viewerId,
+  })
+  const latestResponseCreator = latestResponseCreatorId
+    ? await getUserCached(ctx, args.viewer, latestResponseCreatorId)
+    : null
   const participantUsers = await Promise.all(
     [...participantMap.keys()].map((userId) => getUserCached(ctx, args.viewer, userId)),
   )
@@ -298,6 +308,13 @@ export async function buildThreadSummary(
     latestResponseBondfireVideoId: latestResponsePlayback?.bondfireVideoId,
     latestResponseMuxPlaybackId: latestResponsePlayback?.muxPlaybackId,
     latestResponseMuxPlaybackPolicy: latestResponsePlayback?.muxPlaybackPolicy,
+    ...(latestResponsePlayback && latestResponseCreator
+      ? {
+          latestResponseCreatorName:
+            latestResponseCreator.displayName ?? latestResponseCreator.name,
+          latestResponseCreatorPhotoUrl: latestResponseCreator.photoUrl,
+        }
+      : {}),
     firstUnwatchedResponder: null,
   }
 }

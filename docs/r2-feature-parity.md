@@ -14,7 +14,7 @@ The recording rewrite replaced capture and delivery, but did not replace the Mux
 
 | Feature | Status |
 | --- | --- |
-| New R2 video thumbnails and animated previews | Missing. Feed thumbnail selection only handles legacy playback IDs; new recordings use the fallback artwork. Requires capture/extraction plus private image delivery and feed wiring. |
+| R2 stored thumbnails | Shipped for new recordings: capture extracts a ~400px JPEG frame (`{recordingId}/thumbnail.jpg`), the media Worker stores and serves it behind the same membership/moderation/deletion checks as video, feed thumbnails resolve it directly, and rows without a frame fall back to the newest speaker's photo or initials (never another video's frame). Historical recordings need the operator backfill (`scripts/backfill-segment-thumbnails.mjs`). Animated previews are still missing. |
 | Adaptive quality / lower-data rendition | Missing. R2 serves one source rendition. A size preference cannot reduce bandwidth without additional encoded renditions and a master playlist. |
 | Mux Data quality analytics | Does not cover R2 URLs. Existing app/Convex playback-error telemetry remains; buffering/startup/abandonment metrics need provider-independent instrumentation. |
 | Migrated captions, thumbnails, previews | Preserved in private imports; existing URL actions continue serving them. |

@@ -30,18 +30,30 @@ export function useBondfireThumbnails({ enabled, onBatchError }: UseBondfireThum
   const thumbnailUrls$ = useObservable<Record<string, string | null>>({})
   const loadingKeysRef = useRef<Set<string>>(new Set())
   const generationRef = useRef(0)
+  // A row can be visible before its frame is recorded. Empty results stay
+  // unrendered and come back after a short TTL instead of freezing forever
+  // on the fallback artwork; a handful of misses then settles as final.
+  const retryAtRef = useRef(new Map<string, { at: number; attempts: number }>())
+  const lastBondfiresRef = useRef<ThumbnailBondfire[]>([])
+  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const onBatchErrorRef = useRef(onBatchError)
   onBatchErrorRef.current = onBatchError
 
   const ensureThumbnailUrls = useCallback(
     async (bondfires: ThumbnailBondfire[]) => {
       if (!enabled || bondfires.length === 0) return
+      lastBondfiresRef.current = bondfires
+      const now = Date.now()
+      const cooling = (key: string) => {
+        const entry = retryAtRef.current.get(key)
+        return entry !== undefined && entry.at > now
+      }
 
       const pending = getPendingBondfireThumbnails(
         bondfires,
         thumbnailUrls$.peek(),
         loadingKeysRef.current,
-      )
+      ).filter((item) => !cooling(item.cacheKey))
       if (pending.length === 0) return
 
       const loadingKeys = loadingKeysRef.current
@@ -56,7 +68,20 @@ export function useBondfireThumbnails({ enabled, onBatchError }: UseBondfireThum
 
         batch(() => {
           pending.forEach((item, index) => {
-            thumbnailUrls$[item.cacheKey].set(results[index]?.thumbnailUrl ?? null)
+            const thumbnailUrl = results[index]?.thumbnailUrl
+            if (thumbnailUrl) {
+              retryAtRef.current.delete(item.cacheKey)
+              thumbnailUrls$[item.cacheKey].set(thumbnailUrl)
+            } else {
+              const entry = retryAtRef.current.get(item.cacheKey)
+              const attempts = (entry?.attempts ?? 0) + 1
+              if (attempts >= 4) {
+                retryAtRef.current.delete(item.cacheKey)
+                thumbnailUrls$[item.cacheKey].set(null)
+              } else {
+                retryAtRef.current.set(item.cacheKey, { at: now + 60_000, attempts })
+              }
+            }
           })
         })
       } catch (error) {
@@ -70,12 +95,24 @@ export function useBondfireThumbnails({ enabled, onBatchError }: UseBondfireThum
       } finally {
         for (const item of pending) loadingKeys.delete(item.cacheKey)
       }
+      const coolingCount = retryAtRef.current.size
+      if (coolingCount > 0 && retryTimerRef.current === null) {
+        retryTimerRef.current = setTimeout(() => {
+          retryTimerRef.current = null
+          // Keeping expired entries lets the retry pass overwrite them with a
+          // fresh window; success or the attempt cap is what clears them.
+          if (retryAtRef.current.size > 0) void ensureThumbnailUrls(lastBondfiresRef.current)
+        }, 61_000)
+      }
     },
     [enabled, getThumbnailUrlsBatch, thumbnailUrls$],
   )
 
   const resetThumbnailUrls = useCallback(() => {
     generationRef.current += 1
+    if (retryTimerRef.current !== null) clearTimeout(retryTimerRef.current)
+    retryTimerRef.current = null
+    retryAtRef.current.clear()
     loadingKeysRef.current = new Set()
     thumbnailUrls$.set({})
   }, [thumbnailUrls$])
