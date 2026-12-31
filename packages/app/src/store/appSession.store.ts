@@ -10,9 +10,32 @@ import { startsNewAppSession } from '../utils/appSession'
 export interface AppSessionState {
   /** When the current session started (ms epoch). */
   startedAt: number
+
+  /**
+   * Sign-in adoption recovery bookkeeping, driven by SignInAdoptionWatchdog in
+   * apps/mobile/app/_layout.tsx. Armed the moment a sign-in hands fresh tokens
+   * to the client (appActions.markSignInAdopting) and cleared once the server
+   * confirms the session (appActions.clearSignInAdoption).
+   */
+  signInAdoption: {
+    /** ms epoch the hand-off began; null while nothing is pending. */
+    startedAt: number | null
+    /** The startedAt the watchdog already force-remounted the provider for — one remount per sign-in attempt. */
+    remountedFor: number | null
+  }
+
+  /**
+   * Bumped by the watchdog to remount ConvexAuthProvider (apps/mobile/app/_layout.tsx
+   * uses it as a React key). Recovery bookkeeping only — do not read for logic.
+   */
+  authEpoch: number
 }
 
-export const appSessionStore$ = observable<AppSessionState>({ startedAt: Date.now() })
+export const appSessionStore$ = observable<AppSessionState>({
+  startedAt: Date.now(),
+  signInAdoption: { startedAt: null, remountedFor: null },
+  authEpoch: 0,
+})
 
 let backgroundedAt: number | null = null
 

@@ -204,6 +204,33 @@ export const appActions = {
     appStore$.currentCampId.set(null)
   },
 
+  // ── Sign-in adoption recovery ────────────────────────────────────────────
+  // Driven by SignInAdoptionWatchdog in apps/mobile/app/_layout.tsx: a sign-in
+  // hands fresh tokens to the client, and the watchdog recovers the rare case
+  // where the client stalls before the server confirms the new session.
+
+  /** Arm the watchdog the moment a sign-in flow hands fresh tokens to the client. */
+  markSignInAdopting: () => {
+    appSessionStore$.signInAdoption.startedAt.set(Date.now())
+    appSessionStore$.signInAdoption.remountedFor.set(null)
+  },
+
+  /**
+   * Recovery step: remount ConvexAuthProvider (authEpoch) so it re-reads the
+   * just-stored tokens and rebuilds the WebSocket — the launch path, in place.
+   */
+  remountAuthProvider: () => {
+    const startedAt = appSessionStore$.signInAdoption.startedAt.peek() ?? Date.now()
+    appSessionStore$.signInAdoption.remountedFor.set(startedAt)
+    appSessionStore$.authEpoch.set((epoch) => epoch + 1)
+  },
+
+  /** Done: the server confirmed the session; no recovery pending anymore. */
+  clearSignInAdoption: () => {
+    appSessionStore$.signInAdoption.startedAt.set(null)
+    appSessionStore$.signInAdoption.remountedFor.set(null)
+  },
+
   reset: () => {
     appStore$.set(defaultState)
   },

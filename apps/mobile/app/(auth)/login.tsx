@@ -3,7 +3,7 @@ import { Button, Input, Spinner, Text } from '@bondfires/ui'
 import { Flame } from '@bondfires/ui/icons'
 import { useAuthActions } from '@convex-dev/auth/react'
 import { useObservable, useValue } from '@legendapp/state/react'
-import { useQuery } from 'convex/react'
+import { useConvexAuth, useQuery } from 'convex/react'
 import { useLocalSearchParams, useRouter } from 'expo-router'
 import { useCallback, useEffect, useRef } from 'react'
 import { StatusBar } from 'react-native'
@@ -18,6 +18,10 @@ export default function LoginScreen() {
   const router = useRouter()
   const { redirectTo } = useLocalSearchParams<{ redirectTo?: string }>()
   const { signIn } = useAuthActions()
+  // Server-confirmed auth: true only after the auth provider adopted the fresh
+  // token, the WebSocket re-keyed, AND the server acknowledged the session.
+  // The navigation gate below hangs off it.
+  const { isAuthenticated: serverAuthenticated } = useConvexAuth()
   const currentUser = useQuery(api.users.current)
 
   const form$ = useObservable({
@@ -36,9 +40,19 @@ export default function LoginScreen() {
   // Use a ref to track pending navigation intent, avoiding useEffect dependency loops.
   // The effect reacts to currentUser resolving exactly once per auth outcome.
   const pendingNavRef = useRef(false)
-  // Fallback timer so a slow/flaky Convex WebSocket can't trap the user on the spinner
-  // after signIn already succeeded (see handleLogin).
+  // Set once we have actually navigated away; guards the authed-navigation gate
+  // below against re-firing.
+  const navigatedRef = useRef(false)
+  // Fallback timer so a slow/flaky Convex WebSocket can't trap the user on a
+  // dead login form once auth IS confirmed but users.current never resolves
+  // (see handleLogin — fire-time conditions are checked there, not here).
   const navFallbackRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  // Refs so timer callbacks read the latest auth state at fire time without
+  // re-running effects on every render.
+  const serverAuthenticatedRef = useRef(serverAuthenticated)
+  serverAuthenticatedRef.current = serverAuthenticated
+  const currentUserRef = useRef(currentUser)
+  currentUserRef.current = currentUser
 
   const clearNavFallback = useCallback(() => {
     if (navFallbackRef.current) {
@@ -50,36 +64,45 @@ export default function LoginScreen() {
   // Clean up the fallback timer if the screen unmounts mid-login.
   useEffect(() => clearNavFallback, [clearNavFallback])
 
-  const completePostSignInNavigation = useCallback(
-    (user: Exclude<typeof currentUser, undefined>) => {
-      if (!pendingNavRef.current) return
+  // Complete the sign-in hand-off ONLY on server-confirmed auth.
+  //
+  // users.current keeps serving its cached unauthenticated result (null) until
+  // the fresh sign-in token is adopted and the server confirms the session, so
+  // reacting to that cached null is what turned a stalled token adoption into a
+  // splash → sign-in bounce loop (prod logs, 2026-12-31). The root-level
+  // recovery for the stalled adoption itself lives in SignInAdoptionWatchdog in
+  // apps/mobile/app/_layout.tsx.
+  useEffect(() => {
+    if (navigatedRef.current || !serverAuthenticated || currentUser === undefined) return
 
-      pendingNavRef.current = false
+    if (!currentUser) {
+      // Auth is server-confirmed but there is no user doc — signed-out reality
+      // after all. Hand back to the splash gate, which reroutes or recovers.
+      navigatedRef.current = true
       clearNavFallback()
       form$.isLoading.set(false)
+      router.replace(routes.splash(redirectTo))
+      return
+    }
 
-      const currentEmail = form$.email.peek()
-      if (user && user.emailVerified === false) {
-        router.replace(routes.verifyEmail({ email: currentEmail, redirectTo }))
-      } else if (user) {
-        appActions.setAuth(user._id)
-        router.replace(
-          user.registrationPending
-            ? routes.completeProfile(redirectTo)
-            : resolveAuthRedirect(redirectTo),
-        )
-      } else {
-        router.replace(routes.splash(redirectTo))
-      }
-    },
-    [redirectTo, router, form$, clearNavFallback],
-  )
+    navigatedRef.current = true
+    clearNavFallback()
+    form$.isLoading.set(false)
 
-  // React to auth completion — fires when currentUser resolves after signIn.
-  useEffect(() => {
-    if (!pendingNavRef.current || currentUser === undefined) return
-    completePostSignInNavigation(currentUser)
-  }, [currentUser, completePostSignInNavigation])
+    if (currentUser.emailVerified === false) {
+      router.replace(
+        routes.verifyEmail({ email: currentUser.email ?? form$.email.peek(), redirectTo }),
+      )
+      return
+    }
+
+    appActions.setAuth(currentUser._id)
+    router.replace(
+      currentUser.registrationPending
+        ? routes.completeProfile(redirectTo)
+        : resolveAuthRedirect(redirectTo),
+    )
+  }, [serverAuthenticated, currentUser, form$, clearNavFallback, redirectTo, router])
 
   const handleLogin = async () => {
     const currentEmail = form$.email.get()
@@ -102,17 +125,28 @@ export default function LoginScreen() {
       password: currentPassword,
       flow: 'signIn',
     })
-    const timeoutPromise = new Promise<never>((_, reject) =>
-      setTimeout(
+    // Clear the timer once the race settles either way: Promise.race doesn't
+    // cancel the loser, so a successful sign-in would otherwise leave it
+    // rejecting 30s later as an unhandled rejection.
+    let signInTimeoutId: ReturnType<typeof setTimeout> | null = null
+    const clearSignInTimeout = () => {
+      if (signInTimeoutId !== null) {
+        clearTimeout(signInTimeoutId)
+        signInTimeoutId = null
+      }
+    }
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      signInTimeoutId = setTimeout(
         () => reject(new Error(`Sign in timed out after ${SIGN_IN_TIMEOUT_MS / 1000}s`)),
         SIGN_IN_TIMEOUT_MS,
-      ),
-    )
+      )
+    })
 
     try {
       telemetry.breadcrumb('auth:signInStart', { email: currentEmail })
 
       const result = await Promise.race([signInPromise, timeoutPromise])
+      clearSignInTimeout()
 
       telemetry.breadcrumb('auth:signInResult', {
         hasResult: !!result,
@@ -135,31 +169,36 @@ export default function LoginScreen() {
         return
       }
 
-      // Set pending navigation — the effect above will react when currentUser resolves.
       pendingNavRef.current = true
-      if (currentUser) {
-        completePostSignInNavigation(currentUser)
-        return
-      }
+      // Hand the fresh tokens off to the root-level recovery watchdog
+      // (SignInAdoptionWatchdog in apps/mobile/app/_layout.tsx): if
+      // server-confirmed auth doesn't land shortly, it remounts the auth
+      // provider so it re-reads these tokens and re-keys the WebSocket — the
+      // same thing a kill + relaunch does, without making the user do it.
+      appActions.markSignInAdopting()
 
-      // currentUser resolves over the Convex WebSocket, which can be slow or flaky to
-      // (re)connect on React Native. signIn already succeeded, so never trap the user on
-      // the spinner: if the session query hasn't resolved shortly, route through the
-      // splash gate and let it re-resolve auth state.
-      const POST_SIGN_IN_NAV_TIMEOUT_MS = 6_000
+      // The navigation gate above completes once server-confirmed auth AND the
+      // profile have both landed. If auth confirms but the profile query never
+      // resolves (slow/flaky WebSocket on React Native), don't trap the user on
+      // a dead login form — hand off to the splash gate's reconnect + retry UI.
+      // This replaces the old 6s fallback, which also fired on UNconfirmed auth
+      // and thereby caused the sign-in loop bounce.
+      const POST_SIGN_IN_NAV_TIMEOUT_MS = 15_000
       clearNavFallback()
       navFallbackRef.current = setTimeout(() => {
-        if (!pendingNavRef.current) return
+        if (!pendingNavRef.current || navigatedRef.current) return
+        if (!serverAuthenticatedRef.current || currentUserRef.current !== undefined) return
         pendingNavRef.current = false
         navFallbackRef.current = null
         form$.isLoading.set(false)
         telemetry.warn(
           'auth:navFallback',
-          'currentUser slow to resolve after signIn; navigating via splash gate',
+          'users.current slow to resolve after sign-in; navigating via splash gate',
         )
         router.replace(routes.splash(redirectTo))
       }, POST_SIGN_IN_NAV_TIMEOUT_MS)
     } catch (err) {
+      clearSignInTimeout()
       const errorMessage = err instanceof Error ? err.message : String(err)
 
       // Transient Convex auth blips (token expired during WS reconnect, server
